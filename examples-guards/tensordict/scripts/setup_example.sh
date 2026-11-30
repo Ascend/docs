@@ -10,9 +10,12 @@ fi
 : "${TARGET_ROOT:?TARGET_ROOT is required}"
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-# Keep pip and uv on their configured indexes; the runner proxy handles caching.
+# Cache-service is gone; use the public Huawei Cloud PyPI mirror, which the
+# runners can reach. pypi.org is not reliably reachable from the A3 pool.
+export PIP_INDEX_URL="https://repo.huaweicloud.com/repository/pypi/simple"
 export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi"
-echo "dependency indexes: pip=${PIP_INDEX_URL:-default}"
+export UV_DEFAULT_INDEX="$PIP_INDEX_URL"
+echo "dependency indexes: pip=$PIP_INDEX_URL uv=$UV_DEFAULT_INDEX"
 
 # The CANN base image may contain no PyTorch at all (examples run #1).
 # Follow this project's quick-start setup: reuse a matching pair when present,
