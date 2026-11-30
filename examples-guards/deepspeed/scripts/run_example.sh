@@ -143,29 +143,48 @@ require_overlay_path() {
   fi
 }
 
-run_cifar_moe() {
+run_cifar_moe() (
   require_visible_devices 2 '0,1'
-  local devices
-  devices="$(first_visible_devices 2)"
-  echo "reproducing upstream run_ds_moe.sh on devices $devices"
-  echo "disabling optional torch.compile for DeepSpeed MoE helpers; eager MoE/EP execution is preserved"
-  TORCH_COMPILE_DISABLE=1 \
-  ASCEND_RT_VISIBLE_DEVICES="$devices" \
-  deepspeed \
-    --master_port "$(master_port_for 2)" \
-    --num_nodes 1 \
-    --num_gpus 2 \
-    --bind_cores_to_rank \
-    "$EXAMPLES_ROOT/training/cifar/cifar10_deepspeed.py" \
-    --deepspeed \
-    --moe \
-    --ep-world-size 2 \
-    --num-experts 2 \
-    --top-k 1 \
-    --noisy-gate-policy RSample \
-    --moe-param-group \
-    "${EXTRA_ARGS[@]}"
-}
+  export TORCH_COMPILE_DISABLE=1
+  export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 2)"
+  echo "running upstream run_ds_moe.sh on devices $ASCEND_RT_VISIBLE_DEVICES"
+
+  deepspeed() {
+    local -a args=(--master_port "$(master_port_for 2)")
+    local arg
+    for arg in "$@"; do
+      if [[ "${LAUNCHER:-}" == deepspeed-no-core-binding && "$arg" == --bind_cores_to_rank ]]; then
+        echo "skipping upstream CPU core binding for the CI runner"
+        continue
+      fi
+      args+=("$arg")
+    done
+    command deepspeed "${args[@]}" "${EXTRA_ARGS[@]}"
+  }
+
+  source "$LAUNCH_PATH"
+)
+
+run_hello_deepspeed() (
+  require_visible_devices 1 '0'
+  export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)"
+  echo "running upstream run_ds.sh on device $ASCEND_RT_VISIBLE_DEVICES"
+
+  deepspeed() {
+    local -a args=(--master_port "$(master_port_for 1)")
+    local arg
+    for arg in "$@"; do
+      if [[ "${LAUNCHER:-}" == deepspeed-no-core-binding && "$arg" == --bind_cores_to_rank ]]; then
+        echo "skipping upstream CPU core binding for the CI runner"
+        continue
+      fi
+      args+=("$arg")
+    done
+    command deepspeed "${args[@]}" "${EXTRA_ARGS[@]}"
+  }
+
+  source "$LAUNCH_PATH"
+)
 
 run_cifar_prmoe() {
   require_visible_devices 2 '0,1'
@@ -1154,6 +1173,10 @@ PY
     ;;
   training/cifar/run_ds_moe.sh)
     run_cifar_moe
+    exit 0
+    ;;
+  training/HelloDeepSpeed/run_ds.sh)
+    run_hello_deepspeed
     exit 0
     ;;
   training/cifar/run_ds_prmoe.sh)
