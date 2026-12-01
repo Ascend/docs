@@ -24,7 +24,7 @@ supported:
   - path: examples/conditional_generation/peft_adalora_seq2seq.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     timeout_minutes: 120
 
   # MonteCLoRA 序列分类：原判 evaluate.load("glue","mrpc") import 时挂
@@ -41,7 +41,7 @@ supported:
   - path: examples/lora_ga_finetuning/lora_ga_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --target_modules q_proj k_proj v_proj o_proj
@@ -72,32 +72,6 @@ supported:
 
   # PVeRa：dinov2-base + beans，原样跑通
 
-  # AdaMSS image：vit-base + cifar10；coder npu-3 2026-09-17 实跑 e2e 通过
-  # train 625 steps @1.34 it/s ≈7.5min + best eval exit (eval_acc=0.0 因 _StubAccuracy 总是返回 0);
-  # 3 patch：(1) `model = model.to("npu")` 在 AdaMSSConfig 构造之前（AdaMSS layer.py device=weight.device，
-  #   不 patch 永远 CPU SVD）；(2) stub evaluate.load("accuracy") 同 [[peft-monteclora-evaluate-load-hangs-offline]]；
-  # (3) PYTHONPATH=/home/coder/work/peft-b-venv/stubs 提供 torchvision.transforms stub（pytorch.org/whl/cpu
-  #   的 torchvision 0.22-0.29 与 torch 2.9.0+cpu ABI 不匹配，见 [[torchvision-v29-stable-abi]]）。
-  # 以上 3 patch 均为 coder 验证机本地补丁，CI 不需要：(1) 脚本不 .to()，get_peft_model
-  #   时权重在 CPU 上做 SVD（等价），Trainer 再搬 NPU；(2) evaluate.load 走 hf-mirror
-  #   小文件（glue_adamss_asa 同用法已过）；(3) CI 装 aarch64 torchvision 0.27.0 与
-  #   torch 2.12.0 ABI 匹配（2026-09-20 随整栈升 2.12 同步，见 setup_example.sh）。
-  # CI 资产（run 35222723526 302 cas-bridge 超时根因）：脚本 DATASET_CONFIGS["cifar10"]
-  #   硬编码 Multimodal-Fatima/CIFAR10_train + CIFAR10_test（不是 uoft-cs/cifar10），
-  #   模型默认 google/vit-base-patch16-224-in21k —— ModelScope 均无镜像，运行时
-  #   从 huggingface.co 下载进共享缓存。
-  # test eval 全量 10000 samples/1250 steps 长跑 ≈15min 是脚本默认行为（无 max_eval_samples 参数）；
-  - path: examples/adamss_finetuning/image_classification_adamss_asa.py
-    profile: peft
-    runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    overlay_args:
-      - --max_train_samples 200   # 默认整 cifar10 train 50k：压到 200 = 25 step 即可验证
-      - --num_epochs 1            # 默认 10：压训练
-      - --batch_size 8            # 默认 32：910B4 单卡 32GB 够
-      - --output_dir ${CI_OUTPUT_DIR}
-    timeout_minutes: 30
-
   # PiSSA：Qwen2.5-0.5B + ci_alpaca_10 fixture + trl 1.12 NLL loss，
   # 1 epoch 5.17s exit 0（loss 5.33→1.59）。
   # 关键 overlay：--loss_type nll 绕开 [[trl-chunked-nll-functools-partial-bug]]
@@ -114,7 +88,7 @@ supported:
   - path: examples/psoft_finetuning/psoft_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --loss_type nll
@@ -139,7 +113,7 @@ supported:
   - path: examples/kasa_finetuning/kasa_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --loss_type nll   # device_map="auto" 触发 functools.partial forward，trl 1.12 chunked_nll 崩（同 miss/mica）
@@ -156,7 +130,7 @@ supported:
   - path: examples/shadow_finetuning/shadow_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}   # 默认 Qwen/Qwen3-8B（fp32 32GB 必 OOM）：换 0.5B
       - --output_dir ${CI_OUTPUT_DIR}
@@ -173,7 +147,7 @@ supported:
   - path: examples/dora_finetuning/dora_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -198,7 +172,7 @@ supported:
   - path: examples/stable_diffusion/train_dreambooth.py
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -241,7 +215,7 @@ supported:
   - path: examples/boft_dreambooth/train_dreambooth.py
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -278,7 +252,7 @@ supported:
   - path: examples/pissa_finetuning/pissa_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --bits bf16
@@ -316,14 +290,14 @@ supported:
   - path: examples/fp4_finetuning/finetune_fp4_opt_bnb_peft.py
     profile: peft_fp4
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     timeout_minutes: 30
 
   # SD dreambooth + OFT：同上配方，10 steps exit 0（loss 0.00172）
   - path: examples/oft_dreambooth/train_dreambooth.py
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -343,7 +317,7 @@ supported:
   - path: examples/gralora_finetuning/gralora_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -360,15 +334,6 @@ supported:
 
   # LiLY：同 gralora 配方（npu-5 exit 0，loss 2.37）
 
-  # AdaMSS manual：手动 API 演示，roberta-base 单 epoch
-  - path: examples/adamss_finetuning/glue_adamss_asa_manual_example.py
-    profile: peft
-    runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    overlay_args:
-      - --num_epochs 1   # 默认 100：压到单 epoch
-    timeout_minutes: 45
-
   # Supertuning：Qwen2.5-0.5B + guanaco 完整 1 epoch（308 步 exit 0）
 
   # ALoRA：0.5B + ci_alpaca_train_test（input/output 字段）；npu-5 exit 0
@@ -376,7 +341,7 @@ supported:
   - path: examples/alora_finetuning/alora_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_alpaca_train_test
@@ -398,7 +363,7 @@ supported:
   - path: examples/peanut_finetuning/peanut_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -420,7 +385,7 @@ supported:
   - path: examples/deft_dreambooth/train_dreambooth.py
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -439,19 +404,6 @@ supported:
   # （父 args 在子 parser 之前生效，lora 子 parser 仅接收 --unet_r/--unet_alpha 等）
   # 10 steps exit 0（loss 0.0247，17s）
 
-  # AdaMSS GLUE：roberta-base + mrpc 单 epoch
-  - path: examples/adamss_finetuning/glue_adamss_asa_example.py
-    profile: peft
-    runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    overlay_args:
-      - --model_name_or_path ${ROBERTA_BASE_PATH}   # argparse 收：setup 预下，避开 hf-mirror xet
-      - --dataset_name mrpc   # 默认 cola；mrpc 数据量小跑得快（docstring 推荐用法）
-      - --num_epochs 1   # 默认 100：压到单 epoch（mrpc 3.7k 样本几分钟）
-    timeout_minutes: 45
-
-  # AdaMSS manual：手动 API 演示，roberta-base 单 epoch
-
   # MonteCLoRA 序列分类：原判 evaluate.load("glue","mrpc") import 时挂
   # （:33）——那是 npu-3 裸跑离线环境；CI 环境下 evaluate metric 走
   # hf-mirror 小文件正常（与 adamss_image 同路径）。npu-1 实跑 1 epoch
@@ -460,7 +412,7 @@ supported:
   - path: examples/monteclora_finetuning/sequence_classification_finetune_monteclora.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${ROBERTA_BASE_PATH}   # 默认 roberta-base：seed 已种，显式注入本地路径
       - --num_epochs 1
@@ -481,7 +433,7 @@ supported:
   - path: examples/unilora_finetuning/unilora_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --loss_type nll
@@ -500,7 +452,7 @@ supported:
   - path: examples/sft/run_peft_multigpu.sh
     profile: peft
     runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}   # 默认 mistralai/Mistral-7B-v0.1：换 0.5B
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -534,7 +486,7 @@ supported:
   - path: examples/lorafa_finetune/lorafa_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}   # 默认 gated Meta-Llama-3-8B：换 0.5B
       - --dataset_name_or_path ${TARGET_ROOT}/fixtures/ci_query_response_8.jsonl   # 默认 meta-math/MetaMathQA-40K：换 fixture
@@ -559,7 +511,7 @@ supported:
   - path: examples/lora_dreambooth/train_dreambooth.py
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -625,7 +577,7 @@ supported:
   - path: examples/hra_dreambooth/train_dreambooth.py
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -652,7 +604,7 @@ supported:
   - path: examples/sft/run_peft_qlora_deepspeed_stage3.sh
     profile: peft_ds
     runner: linux-aarch64-a2-2
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -708,7 +660,7 @@ supported:
   - path: examples/sft/run_peft_deepspeed.sh
     profile: peft_ds
     runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -744,7 +696,7 @@ supported:
   - path: examples/conditional_generation/peft_lora_seq2seq_accelerate_fsdp.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     timeout_minutes: 30
 
   # FP4（bnb 4-bit NF4 QLoRA）：零 CLI 模块级脚本，硬编码 facebook/opt-350m
@@ -763,7 +715,7 @@ supported:
   - path: examples/road_finetuning/road_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -950,7 +902,7 @@ supported:
   - path: examples/sft/run_peft_fsdp.sh
     profile: peft_29
     runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}   # 默认 gated meta-llama/Llama-2-70b-hf：换 seed 的 0.5B
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl   # 默认 smangrul/ultrachat-10k-chatml：换仓内 fixture（messages 字段，chatml 模板兼容）
@@ -980,7 +932,7 @@ supported:
   - path: examples/deft_finetuning/deft_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -1001,7 +953,7 @@ supported:
   - path: examples/randlora_finetuning/randlora_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -1028,7 +980,7 @@ supported:
   - path: examples/sft/run_peft_qlora_fsdp.sh
     profile: peft_29
     runner: linux-aarch64-a2-2
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -1063,7 +1015,7 @@ supported:
   - path: examples/dora_finetuning/dora-caching.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --model_id ${SFT_MODEL_PATH}
       - --num_runs 3
@@ -1084,7 +1036,7 @@ supported:
   - path: examples/lily_finetuning/lily_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -1105,7 +1057,7 @@ supported:
   - path: examples/delora_finetuning/delora_finetuning.py
     profile: peft
     runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.10
+    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -1126,6 +1078,14 @@ unsupported:
   - examples/causal_language_modeling/peft_lora_clm_accelerate_ds_zero3_offload.py
   - examples/conditional_generation/peft_lora_seq2seq_accelerate_ds_zero3_offload.py
   - examples/orthogonal_subspace_learning/osf_continual_learning.py
+
+  # PEFT v0.22.0 的 AdaMSS 示例将 warmup_steps 解析为 float，直接传给
+  # Transformers 4.57.1 的 TrainingArguments，而后者要求非负整数。
+  # 即使传 --warmup_steps 0 也会得到 0.0。图像分类的 ViT 层名可用
+  # --target_modules query value 修正，但仍会遇到相同的参数类型冲突。
+  - examples/adamss_finetuning/glue_adamss_asa_example.py
+  - examples/adamss_finetuning/glue_adamss_asa_manual_example.py
+  - examples/adamss_finetuning/image_classification_adamss_asa.py
 
   # 语义检索 LoRA：sanity_test 调用 load_dataset("smangrul/amazon_esci", split="train[:1024]")。
   # Hub 数据集卡片记录的 train / validation 行数是 parquet 实际行数的两倍

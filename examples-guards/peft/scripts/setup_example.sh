@@ -101,8 +101,7 @@ raise SystemExit(
   # conflicts with constraints-npu.txt `cuda-toolkit<0`. The CPU
   # variant is `torch==2.12.0+cpu` (PEP 440 local label) published ONLY
   # at https://download.pytorch.org/whl/cpu/ - so fetch it by direct
-  # URL. We compute the cp tag at runtime because the manifest mixes
-  # py3.10 (30 entries) and py3.12 (15 entries) images.
+  # URL. Compute the wheel ABI tag from the active Python interpreter.
   echo "installing torch==2.12.0+cpu (direct URL) + torch_npu==2.12.0"
   CP_ABI=$(python -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')")
   python -m pip install --no-deps \
