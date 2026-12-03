@@ -176,6 +176,25 @@ _original_load_dataset = _datasets.load_dataset
 def _patched_load_dataset(path, *args, **kwargs):
     if path == "wikitext":
         path = "Salesforce/wikitext"
+        # The HF mirror rate-limits dataset metadata with HTTP 429 (A3 run
+        # 46392938553). Retry with Retry-After or a linear backoff.
+        import time
+        from huggingface_hub.errors import HfHubHTTPError
+
+        for attempt in range(3):
+            try:
+                return _original_load_dataset(path, *args, **kwargs)
+            except HfHubHTTPError as exc:
+                response = getattr(exc, "response", None)
+                if getattr(response, "status_code", None) != 429 or attempt == 2:
+                    raise
+                try:
+                    wait = float(response.headers.get("Retry-After", ""))
+                except (TypeError, ValueError):
+                    wait = 15.0 * (attempt + 1)
+                wait = max(1.0, min(wait, 120.0))
+                print(f"wikitext metadata rate-limited; retry {attempt + 1}/2 in {wait:.0f}s", flush=True)
+                time.sleep(wait)
     return _original_load_dataset(path, *args, **kwargs)
 
 
@@ -220,6 +239,10 @@ PY
 
 setup_deepspeed() {
   install_deepspeed_source
+  if [[ "${EXAMPLE_PATH:-}" == training/HelloDeepSpeed/run_ds.sh &&
+        "${RUNNER_NAME:-}" == linux-aarch64-a2-* ]]; then
+    apt-get install -y build-essential
+  fi
   echo "installing dependencies from the HelloDeepSpeed and CIFAR requirements baselines"
   PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple" \
     python -m pip install "tokenizers>=0.22.0,<0.23" "transformers<5" datasets \
@@ -1520,9 +1543,10 @@ PY
 
 setup_ds_autotune() {
   local model="$1" script="$2"
+  local sentencepiece="${3:-sentencepiece}" protobuf="${4:-protobuf}"
   install_deepspeed_source
   install_example_dependencies 'transformers==4.57.6' 'datasets==3.6.0' \
-    'accelerate>=1.10.1,<2' 'evaluate==0.4.6' scikit-learn sentencepiece protobuf tabulate
+    'accelerate>=1.10.1,<2' 'evaluate==0.4.6' scikit-learn "$sentencepiece" "$protobuf" tabulate
   ms_download_models "AUTOTUNE_MODEL_PATH=$model"
   local work="$GITHUB_WORKSPACE/.ci/deepspeed-autotune"
   mkdir -p "$work"
@@ -1556,7 +1580,18 @@ setup_ds_autotune() {
 }
 
 setup_ds_autotune_bert() { setup_ds_autotune AI-ModelScope/bert-base-cased text-classification/run_glue.py; }
-setup_ds_autotune_deberta() { setup_ds_autotune microsoft/deberta-v3-small text-classification/run_glue.py; }
+setup_ds_autotune_deberta() {
+  # SentencePiece 0.2.3's generated code requires a newer Protobuf runtime.
+  setup_ds_autotune microsoft/deberta-v3-small text-classification/run_glue.py \
+    'sentencepiece==0.2.2' 'protobuf==3.20.3'
+  python - <<'PY'
+import os
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained(os.environ["AUTOTUNE_MODEL_PATH"], local_files_only=True)
+print("DeBERTa autotuning tokenizer:", type(tokenizer).__name__)
+PY
+}
 setup_ds_autotune_distilbert() { setup_ds_autotune AI-ModelScope/distilbert-base-uncased text-classification/run_glue.py; }
 setup_ds_autotune_gpt2() { setup_ds_autotune AI-ModelScope/gpt2 language-modeling/run_clm.py; }
 
