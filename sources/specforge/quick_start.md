@@ -455,7 +455,7 @@ Options:
   -h, --help  Show this message and exit.
 
 Commands:
-  benchmark  benchmark a running SGLang server
+  benchmark  benchmark an SGLang server across tasks and configurations
   export     materialize a runtime checkpoint as a model directory
   train      train a draft model from a typed config
 ```
