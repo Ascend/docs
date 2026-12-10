@@ -6,7 +6,7 @@ AIBrix 是放在 vLLM 前面的推理网关，把 OpenAI 兼容请求转到后�
 
 ### 硬件
 
-Atlas **800T** / **900 A2** 训练系列，Ascend **910B**。本文示例为单卡。
+Atlas **800T** / **900 A2** / **900 A3** 训练系列，Ascend **910B** / **910C**。本文示例为单卡。
 
 ### 软件
 
@@ -28,8 +28,8 @@ Atlas **800T** / **900 A2** 训练系列，Ascend **910B**。本文示例为单�
 
 | 项目     | 内容                                                                              |
 | ------ | ------------------------------------------------------------------------------- |
-| 镜像     | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12` |
-| 设备     | 单卡 Ascend 910B                                                                  |
+| 镜像     | A2（Ascend 910B）：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12`；A3（Ascend 910C）：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12` |
+| 设备     | 单卡 Ascend 910B 或 910C                                                       |
 | Python | 3.12，来自上面的镜像                                                                    |
 
 

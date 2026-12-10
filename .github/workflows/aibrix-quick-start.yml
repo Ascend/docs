@@ -3,7 +3,9 @@
 # forwarded by the gateway. Multiple engines and the Kubernetes control plane
 # stay in the upstream docs; this job does not deploy a cluster.
 #
-# Calls the common engine .github/workflows/quick-start-template.yml.
+# Calls the common engine .github/workflows/quick-start-template.yml once per
+# machine generation (A2/A3) and merges the per-machine result.json files into
+# one artifact.
 
 name: aibrix-quick-start
 
@@ -35,23 +37,26 @@ on:
     paths:
       - 'sources/aibrix/**'
       - 'tests/aibrix/**'
+      - '.github/workflows/aibrix-quick-start.yml'
 
 permissions:
   contents: read
 
 jobs:
-  aibrix-quick-start:
+  qs-a2:
     uses: ./.github/workflows/quick-start-template.yml
     with:
-      # Namespaces cache keys (monitor-state-aibrix-*), artifacts
-      # (aibrix-quick-start-<run_id>) and the test working dir
-      # (workflows/tests/aibrix).
+      # Namespaces cache keys (quick-start-monitor-state-aibrix-a2_*), artifacts
+      # (aibrix-quick-start-<run_id>-a2) and the test working dir
+      # (tests/aibrix; engine sets cwd to the repo root).
       project: aibrix
+      machine_type: a2
       # Self-hosted NPU runner for the test job only; the engine pins
       # the cache I/O jobs (restore-cache / publish-and-persist) to
       # GitHub-hosted ubuntu-latest.
       test_runner: '["linux-aarch64-a2-1"]'
       image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+      container_options: ''
       # 2 h budget. Cold path is vLLM / vllm-ascend wheels plus a ~1 GB
       # Hugging Face snapshot of Qwen2.5-0.5B-Instruct, then Envoy +
       # gateway + one chat completion. Do not add a container bind-mount
@@ -67,7 +72,45 @@ jobs:
       doc_path: https://github.com/Ascend/docs/blob/main/sources/aibrix/quick_start.md
       # cwd is the repo root inside the `workflows` checkout (matches
       # engine template's `working-directory: workflows`); env contract
-      # (MONITORED_DOC_URL / UPSTREAM_REF / NPU_READY) is injected by the
-      # engine. All project env prep lives in the test subclass's
-      # prepare_environment hook.
+      # (MONITORED_DOC_URL / UPSTREAM_REF / NPU_READY / MACHINE_TYPE) is
+      # injected by the engine. All project env prep lives in the test
+      # subclass's prepare_environment hook.
       test_command: python -m unittest tests.aibrix.test_quick_start_ascend -v 2>&1
+
+  qs-a3:
+    uses: ./.github/workflows/quick-start-template.yml
+    with:
+      project: aibrix
+      machine_type: a3
+      # Atlas 900 A3 (Ascend 910C) leg. The doc serves one engine on one
+      # card and the test hook pins ASCEND_RT_VISIBLE_DEVICES=0 on A3, so
+      # the 2-card A3 pool runner still exposes exactly one card.
+      test_runner: '["linux-aarch64-a3-800i-ascend-docs-fed-2"]'
+      # Standard CANN image, 910C flavour, same CANN line as the A2 leg.
+      image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+      # Empty: the A3 fed runner ignores Docker create options (measured on
+      # run 45346072343), so a bind mount for /root/.cache would be a no-op.
+      # NPUs come from the cluster device-plugin.
+      container_options: ''
+      # 30 min more than A2: the pool's pip cache is not guaranteed to
+      # survive between runs, so a cold run re-installs the vLLM /
+      # vllm-ascend / triton-ascend wheels before the gateway round trip.
+      timeout_minutes: 150
+      upstream_repo: vllm-project/aibrix
+      doc_url: 'https://raw.githubusercontent.com/Ascend/docs/{0}/sources/aibrix/quick_start.md'
+      doc_path: https://github.com/Ascend/docs/blob/main/sources/aibrix/quick_start.md
+      test_command: python -m unittest tests.aibrix.test_quick_start_ascend -v 2>&1
+
+  merge:
+    needs: [qs-a2, qs-a3]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (provides the merge action)
+        uses: actions/checkout@v6
+      - name: Merge per-machine results into one artifact
+        uses: ./.github/actions/merge-quick-start-results
+        with:
+          project: aibrix
+          result_a2: ${{ needs.qs-a2.outputs.result_json }}
+          result_a3: ${{ needs.qs-a3.outputs.result_json }}
