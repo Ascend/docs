@@ -43,6 +43,41 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
     _CANN_SET_ENV = '/usr/local/Ascend/ascend-toolkit/set_env.sh'
 
     @classmethod
+    def _report_index_state(cls) -> None:
+        """Print what the A3 pool's pip can see for ``unsloth_zoo``.
+
+        Four A3 runs failed on ``No matching distribution found for
+        unsloth_zoo>=2026.12.5`` while the A2 leg installed 2026.12.5 from
+        the same mirror minutes apart. This dumps both index pages and pip's
+        own view so the next run shows whether the pool is hitting a stale
+        edge or pip is dropping an index.
+        """
+        for url in (
+            'https://repo.huaweicloud.com/repository/pypi/simple/unsloth-zoo/',
+            'https://pypi.org/simple/unsloth-zoo/',
+        ):
+            probe = subprocess.run(
+                ['bash', '-c', f'curl -s -o /dev/null -w "%{{http_code}}" {url}'],
+                capture_output=True, text=True, check=False,
+            )
+            body = subprocess.run(
+                ['bash', '-c', f'curl -s {url}'],
+                capture_output=True, text=True, check=False,
+            )
+            print(
+                f'setup: index {url} http={probe.stdout.strip()} '
+                f'has_2026.12.5={"2026.12.5" in body.stdout} '
+                f'bytes={len(body.stdout)}'
+            )
+        seen = subprocess.run(
+            ['python', '-m', 'pip', 'index', 'versions', 'unsloth_zoo'],
+            capture_output=True, text=True, check=False,
+        )
+        print(f'setup: pip index versions unsloth_zoo rc={seen.returncode}')
+        print(seen.stdout.strip()[:2000])
+        print(seen.stderr.strip()[:2000])
+
+    @classmethod
     def prepare_environment(cls) -> None:
         path_dirs = '/usr/local/sbin:/usr/local/bin'
         current_path = os.environ.get('PATH', '')
@@ -59,6 +94,7 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
         if os.environ.get('MACHINE_TYPE') == 'a3':
             os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
             os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+            cls._report_index_state()
 
         if os.path.isfile(cls._CANN_SET_ENV):
             merged = subprocess.run(
