@@ -176,6 +176,14 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
         # cas-server.xethub.hf.co and is not covered by HF_ENDPOINT.
         os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
 
+        # A3 runners reach Hugging Face only through the mirror (direct
+        # access returns 503); A2 dials huggingface.co directly. The doc
+        # pulls Qwen3-0.6B through the HF hub. The visible device set is
+        # not narrowed here: the doc exports ASCEND_RT_VISIBLE_DEVICES=0
+        # itself before `vllm serve`.
+        if os.environ.get('MACHINE_TYPE') == 'a3':
+            os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
+
         prev_autoload = os.environ.get('TORCH_DEVICE_BACKEND_AUTOLOAD')
         os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD'] = '0'
         try:

@@ -16,7 +16,7 @@ llm-d 是架在推理引擎之上的路由层。最小部署是三个进程：
 
 ### 硬件
 
-Atlas **800T** / **900 A2** 训练系列（Ascend **910B**）。本文示例为单卡。
+Atlas **800T** / **900 A2** / **900 A3** 训练系列（Ascend **910B** / **910C**）。本文示例为单卡。
 
 ### 软件
 
@@ -30,8 +30,8 @@ Atlas **800T** / **900 A2** 训练系列（Ascend **910B**）。本文示例为�
 
 | 项目            | 内容                                                                              |
 | ------------- | ------------------------------------------------------------------------------- |
-| 机器            | Atlas 900 A2，Ascend 910B4，单卡                                                    |
-| 镜像            | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12` |
+| 机器            | Atlas 900 A2（Ascend 910B4）或 Atlas 900 A3（Ascend 910C），单卡                    |
+| 镜像            | A2：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12`；A3：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12` |
 | Python        | 3.12，来自上面的镜像                                                                    |
 | CANN          | 9.1.0                                                                           |
 | llm-d 配置仓     | Release tag，看护里替换尖括号里的版本                                                        |
