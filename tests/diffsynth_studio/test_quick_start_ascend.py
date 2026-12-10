@@ -83,6 +83,17 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
         if path_dirs not in current_path:
             os.environ['PATH'] = f'{path_dirs}:{current_path}'
 
+        # A3 runners reach Hugging Face only through the mirror (direct
+        # access returns 503); A2 dials huggingface.co directly. The doc
+        # pulls stable-diffusion-v1-5 through the HF hub. Xet off on A3:
+        # its data plane lives on cas-bridge.xethub.hf.co, outside
+        # HF_ENDPOINT. The A3 pool runner exposes two cards while the doc
+        # runs the pipeline on npu:0, so keep one visible card there.
+        if os.environ.get('MACHINE_TYPE') == 'a3':
+            os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
+            os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+            os.environ.setdefault('ASCEND_RT_VISIBLE_DEVICES', '0')
+
         ensure_safetensors()
         report_huggingface_state(cls._MODEL_ID)
         purge_huggingface_corrupt(resolve_huggingface_cache())

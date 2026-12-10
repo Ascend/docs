@@ -7,7 +7,7 @@
 
 ### 硬件
 
-Atlas 800T / 900 A2 训练系列，Ascend 910B。本文示例为单卡。
+Atlas 800T / 900 A2 / 900 A3 训练系列，Ascend 910B / 910C。本文示例为单卡。
 
 ### 软件
 
@@ -23,7 +23,7 @@ Atlas 800T / 900 A2 训练系列，Ascend 910B。本文示例为单卡。
 
 ### 本文验证环境
 
-看护镜像为 `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12`。该镜像自带 Python 3.12。torch 使用 CPU 轮子，版本号以 `+cpu` 结尾。这组版本不是唯一支持组合。
+看护镜像：A2（Ascend 910B）为 `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12`，A3（Ascend 910C）为 `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12`。两个镜像都自带 Python 3.12。torch 使用 CPU 轮子，版本号以 `+cpu` 结尾。这组版本不是唯一支持组合。
 
 ## 1. 加载 CANN 环境
 
