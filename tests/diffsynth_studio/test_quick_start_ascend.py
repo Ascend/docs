@@ -99,7 +99,7 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
                 subprocess.run(
                     [
                         'curl', '-fL', '--retry', '1', '--retry-delay', '5',
-                        '--connect-timeout', '30', '--max-time', '900',
+                        '--connect-timeout', '30', '--max-time', '600',
                         '-o', str(partial),
                         f'{cls._MODELSCOPE_BASE}/{relative}',
                     ],

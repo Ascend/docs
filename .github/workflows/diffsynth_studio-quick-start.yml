@@ -92,8 +92,11 @@ jobs:
       container_options: ''
       # 30 min more than A2: the pool's pip cache is not guaranteed to
       # survive between runs, so a cold run re-installs torch_npu plus the
-      # DiffSynth-Studio dependency set and re-downloads the ~4 GB SD 1.5
-      # snapshot through hf-mirror before the five inference steps.
+      # DiffSynth-Studio dependency set. The ~4 GB SD 1.5 weights are primed
+      # from ModelScope by the test hook, not fetched through hf-mirror: the
+      # A3 pool's hf-mirror account is over its egress quota, one run spent
+      # 1 h 25 min on the unet alone. The hook caps each file at 600 s with
+      # one retry, so the seven files cannot add up to more than 140 min.
       timeout_minutes: 150
       upstream_repo: modelscope/DiffSynth-Studio
       doc_url: 'https://raw.githubusercontent.com/Ascend/docs/{0}/sources/diffsynth_studio/quick_start.md'
