@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import subprocess
 import unittest
+from pathlib import Path
 
 from doc_test.base import MarkdownDocTestBase
 from doc_test.model_cache import (
@@ -49,6 +50,66 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
 
     _MODEL_ID = 'stable-diffusion-v1-5/stable-diffusion-v1-5'
     _CANN_SET_ENV = '/usr/local/Ascend/ascend-toolkit/set_env.sh'
+
+    # DiffSynth resolves ``ModelConfig(model_id=..., origin_file_pattern=...)``
+    # against ``<DIFFSYNTH_MODEL_BASE_PATH or ./models>/<model_id>/``, and its
+    # ``download()`` passes the files already sitting there as
+    # ``ignore_patterns``. So priming that tree on A3 makes the doc's own
+    # snapshot_download skip the weights.
+    _MODELSCOPE_BASE = (
+        'https://modelscope.cn/models/AI-ModelScope/stable-diffusion-v1-5'
+        '/resolve/master'
+    )
+    _MODEL_FILES = (
+        'text_encoder/model.safetensors',
+        'unet/diffusion_pytorch_model.safetensors',
+        'vae/diffusion_pytorch_model.safetensors',
+        'tokenizer/merges.txt',
+        'tokenizer/special_tokens_map.json',
+        'tokenizer/tokenizer_config.json',
+        'tokenizer/vocab.json',
+    )
+
+    @classmethod
+    def _prime_model_from_modelscope(cls) -> None:
+        """Fetch the SD 1.5 weights from ModelScope into the doc's model dir.
+
+        The A3 pool reaches Hugging Face only through hf-mirror, whose shared
+        account is over its egress quota: run 48539906184 spent 13.5 min on
+        one file and then got HTTP 429 on the repo API, and run 48572081248
+        spent 1 h 25 min on the unet alone and blew the 2 h per-command
+        timeout. ModelScope hosts the same bytes at the same relative paths,
+        so the doc's pipeline loads them from disk instead.
+
+        ``DIFFSYNTH_SKIP_DOWNLOAD`` is set for the same reason: with every
+        file already present, DiffSynth would still call the hf-mirror repo
+        API before skipping the download, and that call is what got rate
+        limited. The A2 leg keeps the document's own Hugging Face path.
+        """
+        model_dir = Path.cwd() / 'models' / cls._MODEL_ID
+        for relative in cls._MODEL_FILES:
+            target = model_dir / relative
+            if target.is_file() and target.stat().st_size > 0:
+                print(f'setup: model file already present {target}')
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            partial = target.with_name(f'{target.name}.part')
+            print(f'setup: seeding {target} from ModelScope')
+            try:
+                subprocess.run(
+                    [
+                        'curl', '-fL', '--retry', '3', '--retry-delay', '5',
+                        '--connect-timeout', '30',
+                        '-o', str(partial),
+                        f'{cls._MODELSCOPE_BASE}/{relative}',
+                    ],
+                    check=True,
+                )
+                partial.replace(target)
+            finally:
+                partial.unlink(missing_ok=True)
+            print(f'setup: seeded {target} ({target.stat().st_size}B)')
+        os.environ['DIFFSYNTH_SKIP_DOWNLOAD'] = 'True'
 
     @classmethod
     def prepare_environment(cls) -> None:
@@ -93,6 +154,7 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
             os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
             os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
             os.environ.setdefault('ASCEND_RT_VISIBLE_DEVICES', '0')
+            cls._prime_model_from_modelscope()
 
         ensure_safetensors()
         report_huggingface_state(cls._MODEL_ID)
