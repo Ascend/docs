@@ -165,7 +165,7 @@ python -m pip install --retries 3 --only-binary=vllm-ascend \
   --extra-index-url https://download.pytorch.org/whl/cpu/ \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
   'vllm-ascend==0.23.0'
-soc=$(python -c 'import torch_npu; print(torch_npu.npu.get_soc_version())')
+soc=$(python -c 'import torch_npu; print(torch_npu.npu.get_soc_version())' || echo 0)
 if [ "$soc" -ge 250 ] && [ "$soc" -le 255 ]; then
   py=$(python -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
   whl="vllm_ascend-0.23.0-${py}-${py}-manylinux_2_34_aarch64"
