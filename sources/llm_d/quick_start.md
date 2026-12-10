@@ -86,7 +86,7 @@ npu-smi info
 
 ## 3. 安装 vLLM Ascend
 
-安装 `vllm`、`vllm-ascend` 和 `triton-ascend`。`vllm-ascend` 的 wheel 按 SoC 分别构建，默认索引上只有 910B 那份，910C 上要换成昇腾变体索引里的 A3 构建，否则引擎启动时会断言 SoC 不匹配并退出。
+安装 `vllm`、`vllm-ascend` 和 `triton-ascend`。`vllm-ascend` 的 wheel 按 SoC 分别构建。命令里的 `--extra-index-url .../pypi/variant` 对普通 pip 不生效，实际装到的仍是默认索引上那份 910B 构建；910C 上要显式换成昇腾变体索引里的 A3 构建，否则引擎启动时会断言 SoC 不匹配并退出。
 
 ```shell #test id="install"
 python -m pip install --retries 3 'vllm==0.23.0' 'filelock>=3.16.1,<4.3'
