@@ -104,7 +104,7 @@ cmake version 3...
 
 ## 4. 安装 vLLM-Ascend
 
-按 [vLLM-Ascend 安装文档](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) 安装配套的 `vllm`、`vllm-ascend` 和 `triton-ascend`。`vllm-ascend` 会把 `torch` 换成昇腾索引的 2.10.0 构建，最后再装回与 `torch_npu` 同版本的 CPU 构建。
+按 [vLLM-Ascend 安装文档](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) 安装配套的 `vllm`、`vllm-ascend` 和 `triton-ascend`。`vllm-ascend` 会把 `torch` 换成昇腾索引的 2.10.0 构建，最后再装回与 `torch_npu` 同版本的 CPU 构建。`vllm-ascend` 的 wheel 按 SoC 分别构建，默认索引上只有 910B 那份，910C 上要换成昇腾变体索引里的 A3 构建，否则引擎启动时会断言 SoC 不匹配并退出。
 
 ```shell #test id="install-vllm"
 python -m pip install --retries 3 vllm==0.23.0
@@ -112,6 +112,15 @@ python -m pip install \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/variant \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
   vllm-ascend==0.23.0
+soc=$(python -c 'import torch_npu; print(torch_npu.npu.get_soc_version())')
+if [ "$soc" -ge 250 ] && [ "$soc" -le 255 ]; then
+  py=$(python -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+  whl="vllm_ascend-0.23.0-${py}-${py}-manylinux_2_34_aarch64"
+  curl -fL --retry 3 -o "/tmp/${whl}-a3.whl" \
+    "https://mirrors.huaweicloud.com/ascend/repos/pypi/variant/vllm-ascend/${whl}-a3.whl"
+  mv "/tmp/${whl}-a3.whl" "/tmp/${whl}.whl"
+  python -m pip install --retries 3 --force-reinstall --no-deps "/tmp/${whl}.whl"
+fi
 python -m pip install --retries 3 \
   --index-url https://download.pytorch.org/whl/cpu \
   --extra-index-url https://pypi.org/simple \
@@ -211,7 +220,7 @@ python -c "import lmcache, lmcache_ascend, torch, torch_npu; from lmcache_ascend
 ```shell #test-result id="install-lmcache-ascend" load="lmcache_ver>>ver"
 ...
 lmcache <ver>...
-soc Ascend910B...
+soc Ascend910...
 c_ops_ok True
 npu_available True
 ```
