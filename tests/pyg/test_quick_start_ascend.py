@@ -68,13 +68,23 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
             if target.is_file() and target.stat().st_size > 0:
                 print(f'setup: cora raw file already present {target}')
                 continue
-            subprocess.run(
-                [
-                    'curl', '-fsSL', '--retry', '3', '--max-time', '120',
-                    '-o', str(target), f'{cls._PLANETOID_BASE}/{name}',
-                ],
-                check=True,
-            )
+            # Download to a .part sibling and rename only on success: the
+            # skip check above accepts any non-empty file, so a curl that
+            # dies mid-transfer would otherwise leave a truncated blob that
+            # every later A3 run treats as already primed.
+            partial = target.with_name(f'{target.name}.part')
+            try:
+                subprocess.run(
+                    [
+                        'curl', '-fsSL', '--retry', '3', '--max-time', '120',
+                        '-o', str(partial),
+                        f'{cls._PLANETOID_BASE}/{name}',
+                    ],
+                    check=True,
+                )
+                partial.replace(target)
+            finally:
+                partial.unlink(missing_ok=True)
             print(f'setup: primed {target} ({target.stat().st_size}B)')
 
     @classmethod
