@@ -59,6 +59,20 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
         if os.environ.get('MACHINE_TYPE') == 'a3':
             os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
             os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+            # The engine pins PIP_INDEX_URL to repo.huaweicloud.com. On the
+            # A3 pool that hostname serves a stale copy of the simple index:
+            # nine runs failed on ``unsloth_zoo>=2026.12.5`` while the A2 leg
+            # installed 2026.12.5 from the same repo, and a diagnostic showed
+            # both repo.huaweicloud.com and pypi.org returning the same
+            # 132032-byte page without 2026.12.5. mirrors.huaweicloud.com is
+            # the other hostname for the same repo, is already proven
+            # reachable from this pool (the doc's own triton-ascend install
+            # uses it), and serves a copy that does list 2026.12.5. The doc's
+            # failing install passes --extra-index-url but no --index-url, so
+            # PIP_INDEX_URL is the lever that applies to it.
+            os.environ['PIP_INDEX_URL'] = (
+                'https://mirrors.huaweicloud.com/repository/pypi/simple'
+            )
 
         if os.path.isfile(cls._CANN_SET_ENV):
             merged = subprocess.run(
