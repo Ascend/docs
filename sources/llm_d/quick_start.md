@@ -98,7 +98,7 @@ soc=$(python -c 'import torch_npu; print(torch_npu.npu.get_soc_version())' || ec
 if [ "$soc" -ge 250 ] && [ "$soc" -le 255 ]; then
   py=$(python -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
   whl="vllm_ascend-0.23.0-${py}-${py}-manylinux_2_34_aarch64"
-  curl -fL --retry 3 -o "/tmp/${whl}-a3.whl" \
+  curl -fL --retry 3 --max-time 600 -o "/tmp/${whl}-a3.whl" \
     "https://mirrors.huaweicloud.com/ascend/repos/pypi/variant/vllm-ascend/${whl}-a3.whl"
   mv "/tmp/${whl}-a3.whl" "/tmp/${whl}.whl"
   python -m pip install --retries 3 --force-reinstall --no-deps "/tmp/${whl}.whl"
