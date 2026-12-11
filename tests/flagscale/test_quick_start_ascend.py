@@ -104,6 +104,16 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
                 os.environ['PATH'] = f'{venv_prefix}:{current}'
         print('setup: sourced CANN and ATB env')
 
+        # A3 runners reach Hugging Face only through the mirror (direct
+        # access returns 503); A2 dials huggingface.co directly. The doc
+        # pulls Qwen2.5-0.5B through the HF hub. Xet off on A3: its data
+        # plane lives on cas-bridge.xethub.hf.co, outside HF_ENDPOINT.
+        # The visible device set is deliberately NOT narrowed: the doc
+        # exports ASCEND_RT_VISIBLE_DEVICES=0,1 and runs tensor parallel 2.
+        if os.environ.get('MACHINE_TYPE') == 'a3':
+            os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
+            os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+
         ensure_safetensors()
         report_huggingface_state(cls._MODEL_ID)
         purge_huggingface_corrupt(resolve_huggingface_cache())

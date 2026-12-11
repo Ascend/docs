@@ -6,7 +6,7 @@ FlagScale 是覆盖训练、推理与服务的统一命令行工具。本文在�
 
 ### 硬件
 
-Atlas **800T** / **900 A2** 训练系列，芯片为 Ascend **910B**。本文示例为两张卡，tensor parallel 为 2。
+Atlas **800T** / **900 A2** / **900 A3** 训练系列，芯片为 Ascend **910B** / **910C**。本文示例为两张卡，tensor parallel 为 2。
 
 ### 软件
 
@@ -24,8 +24,8 @@ Atlas **800T** / **900 A2** 训练系列，芯片为 Ascend **910B**。本文示
 
 | 项目 | 内容 |
 | --- | --- |
-| 镜像 | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12` |
-| 设备 | 两张 Ascend 910B |
+| 镜像 | A2（Ascend 910B）：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12`；A3（Ascend 910C）：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12` |
+| 设备 | 两张 Ascend 910B 或两张 Ascend 910C |
 | Python | 3.12，来自上面的镜像 |
 | vLLM / vLLM-Ascend | 0.23.0 / 0.23.0 |
 | torch / torch_npu | 2.10.0 / 2.10.0.post4 |
@@ -93,7 +93,7 @@ Python ...
 
 ## 3. 安装 vLLM-Ascend
 
-按 [vLLM-Ascend 安装说明](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) 安装 `vllm` 0.23.0、`vllm-ascend` 0.23.0、`ml_dtypes` 0.5.4，再重装 `triton-ascend` 3.2.2。
+按 [vLLM-Ascend 安装说明](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) 安装 `vllm` 0.23.0、`vllm-ascend` 0.23.0、`ml_dtypes` 0.5.4，再重装 `triton-ascend` 3.2.2。`vllm-ascend` 的 wheel 按 SoC 分别构建。命令里的 `--extra-index-url .../pypi/variant` 对普通 pip 不生效，实际装到的仍是默认索引上那份 910B 构建；910C 上要显式换成昇腾变体索引里的 A3 构建，否则引擎启动时会断言 SoC 不匹配并退出。
 
 ```shell #test id="install-vllm"
 python -m pip install --retries 3 vllm==0.23.0
@@ -101,6 +101,15 @@ python -m pip install \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/variant \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
   vllm-ascend==0.23.0
+soc=$(python -c 'import torch_npu; print(torch_npu.npu.get_soc_version())' || echo 0)
+if [ "$soc" -ge 250 ] && [ "$soc" -le 255 ]; then
+  py=$(python -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+  whl="vllm_ascend-0.23.0-${py}-${py}-manylinux_2_34_aarch64"
+  curl -fL --retry 3 --max-time 600 -o "/tmp/${whl}-a3.whl" \
+    "https://mirrors.huaweicloud.com/ascend/repos/pypi/variant/vllm-ascend/${whl}-a3.whl"
+  mv "/tmp/${whl}-a3.whl" "/tmp/${whl}.whl"
+  python -m pip install --retries 3 --force-reinstall --no-deps "/tmp/${whl}.whl"
+fi
 python -m pip install --retries 3 'ml_dtypes==0.5.4'
 python -m pip install --force-reinstall --no-deps \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
