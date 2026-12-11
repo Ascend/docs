@@ -6,7 +6,7 @@ PyG（PyTorch Geometric）是基于 PyTorch 的图神经网络库，提供图数
 
 ### 硬件
 
-Atlas 900 A2 训练系列产品，单卡。
+Atlas 900 A2 / 900 A3 训练系列产品，单卡。
 
 ### 软件
 
@@ -19,8 +19,8 @@ Atlas 900 A2 训练系列产品，单卡。
 
 ### 本文验证环境
 
-- 机器类型：Atlas 900 A2（Ascend 910B4，32 GB × 1），Ubuntu 22.04
-- 配套镜像：swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+- 机器类型：Atlas 900 A2（Ascend 910B4，32 GB × 1）或 Atlas 900 A3（Ascend 910C），Ubuntu 22.04
+- 配套镜像：A2 为 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12；A3 为 swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
 
 | 组件 | 版本 |
 | --- | --- |
