@@ -1,6 +1,8 @@
 # diffsynth_studio quick start guard - project thin trigger.
 #
-# Calls the common engine .github/workflows/quick-start-template.yml;
+# Calls the common engine .github/workflows/quick-start-template.yml once per
+# machine generation (A2/A3) and merges the per-machine result.json files into
+# one artifact.
 
 name: diffsynth_studio-quick-start
 
@@ -32,23 +34,26 @@ on:
     paths:
       - 'sources/diffsynth_studio/**'
       - 'tests/diffsynth_studio/**'
+      - '.github/workflows/diffsynth_studio-quick-start.yml'
 
 permissions:
   contents: read
 
 jobs:
-  diffsynth_studio-quick-start:
+  qs-a2:
     uses: ./.github/workflows/quick-start-template.yml
     with:
-      # Namespaces cache keys (monitor-state-diffsynth_studio-*), artifacts
-      # (diffsynth_studio-quick-start-<run_id>) and the test working dir
-      # (workflows/tests/diffsynth_studio).
+      # Namespaces cache keys (quick-start-monitor-state-diffsynth_studio-a2_*),
+      # artifacts (diffsynth_studio-quick-start-<run_id>-a2) and the test
+      # working dir (tests/diffsynth_studio; engine sets cwd to the repo root).
       project: diffsynth_studio
+      machine_type: a2
       # Self-hosted NPU runner for the test job only; the engine pins
       # the cache I/O jobs (restore-cache / publish-and-persist) to
       # GitHub-hosted ubuntu-latest.
       test_runner: '["linux-aarch64-a2-1"]'
       image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+      container_options: ''
       # 2 h budget. Cold path is torch-npu wheels plus a ~4 GB Hugging Face
       # snapshot of stable-diffusion-v1-5, then five SD inference steps.
       # Do not add a container bind-mount for /root/.cache: the runner
@@ -65,7 +70,49 @@ jobs:
       doc_path: https://github.com/Ascend/docs/blob/main/sources/diffsynth_studio/quick_start.md
       # cwd is the repo root inside the `workflows` checkout (matches
       # engine template's `working-directory: workflows`); env contract
-      # (MONITORED_DOC_URL / UPSTREAM_REF / NPU_READY) is injected by the
-      # engine. All project env prep lives in the test subclass's
-      # prepare_environment hook.
+      # (MONITORED_DOC_URL / UPSTREAM_REF / NPU_READY / MACHINE_TYPE) is
+      # injected by the engine. All project env prep lives in the test
+      # subclass's prepare_environment hook.
       test_command: python -m unittest tests.diffsynth_studio.test_quick_start_ascend -v 2>&1
+
+  qs-a3:
+    uses: ./.github/workflows/quick-start-template.yml
+    with:
+      project: diffsynth_studio
+      machine_type: a3
+      # Atlas 900 A3 (Ascend 910C) leg. The doc runs the SD pipeline on
+      # npu:0 and the test hook pins ASCEND_RT_VISIBLE_DEVICES=0 on A3, so
+      # the 2-card A3 pool runner still exposes exactly one card.
+      test_runner: '["linux-aarch64-a3-800i-ascend-docs-fed-2"]'
+      # Standard CANN image, 910C flavour, same CANN line as the A2 leg.
+      image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+      # Empty: the A3 fed runner ignores Docker create options (measured on
+      # run 45346072343), so a bind mount for /root/.cache would be a no-op.
+      # NPUs come from the cluster device-plugin.
+      container_options: ''
+      # 30 min more than A2: the pool's pip cache is not guaranteed to
+      # survive between runs, so a cold run re-installs torch_npu plus the
+      # DiffSynth-Studio dependency set. The ~4 GB SD 1.5 weights are primed
+      # from ModelScope by the test hook, not fetched through hf-mirror: the
+      # A3 pool's hf-mirror account is over its egress quota, one run spent
+      # 1 h 25 min on the unet alone. The hook caps each file at 600 s with
+      # one retry, so the seven files cannot add up to more than 140 min.
+      timeout_minutes: 150
+      upstream_repo: modelscope/DiffSynth-Studio
+      doc_url: 'https://raw.githubusercontent.com/Ascend/docs/{0}/sources/diffsynth_studio/quick_start.md'
+      doc_path: https://github.com/Ascend/docs/blob/main/sources/diffsynth_studio/quick_start.md
+      test_command: python -m unittest tests.diffsynth_studio.test_quick_start_ascend -v 2>&1
+
+  merge:
+    needs: [qs-a2, qs-a3]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (provides the merge action)
+        uses: actions/checkout@v6
+      - name: Merge per-machine results into one artifact
+        uses: ./.github/actions/merge-quick-start-results
+        with:
+          project: diffsynth_studio
+          result_a2: ${{ needs.qs-a2.outputs.result_json }}
+          result_a3: ${{ needs.qs-a3.outputs.result_json }}
