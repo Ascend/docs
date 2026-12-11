@@ -6,7 +6,7 @@ AIBrix 是放在 vLLM 前面的推理网关，把 OpenAI 兼容请求转到后�
 
 ### 硬件
 
-Atlas **800T** / **900 A2** 训练系列，Ascend **910B**。本文示例为单卡。
+Atlas **800T** / **900 A2** / **900 A3** 训练系列，Ascend **910B** / **910C**。本文示例为单卡。
 
 ### 软件
 
@@ -28,8 +28,8 @@ Atlas **800T** / **900 A2** 训练系列，Ascend **910B**。本文示例为单�
 
 | 项目     | 内容                                                                              |
 | ------ | ------------------------------------------------------------------------------- |
-| 镜像     | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12` |
-| 设备     | 单卡 Ascend 910B                                                                  |
+| 镜像     | A2（Ascend 910B）：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12`；A3（Ascend 910C）：`swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12` |
+| 设备     | 单卡 Ascend 910B 或 910C                                                       |
 | Python | 3.12，来自上面的镜像                                                                    |
 
 
@@ -154,7 +154,7 @@ chmod +x .aibrix-quick-start/bin/envoy
 
 ### 3.4 安装 vLLM-Ascend
 
-按 [vLLM-Ascend 安装说明](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) 安装与 CANN 9.1.0 配套的 `vllm` 0.23.0、`vllm-ascend` 0.23.0 和 `triton-ascend` 3.2.2。
+按 [vLLM-Ascend 安装说明](https://docs.vllm.ai/projects/ascend/en/latest/installation.html) 安装与 CANN 9.1.0 配套的 `vllm` 0.23.0、`vllm-ascend` 0.23.0 和 `triton-ascend` 3.2.2。`vllm-ascend` 的 wheel 按 SoC 分别构建，默认索引上只有 910B 那份，910C 上要换成昇腾变体索引里的 A3 构建，否则引擎启动时会断言 SoC 不匹配并退出。
 
 ```shell #test id="install-vllm"
 set -eu
@@ -165,6 +165,15 @@ python -m pip install --retries 3 --only-binary=vllm-ascend \
   --extra-index-url https://download.pytorch.org/whl/cpu/ \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
   'vllm-ascend==0.23.0'
+soc=$(python -c 'import torch_npu; print(torch_npu.npu.get_soc_version())' || echo 0)
+if [ "$soc" -ge 250 ] && [ "$soc" -le 255 ]; then
+  py=$(python -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+  whl="vllm_ascend-0.23.0-${py}-${py}-manylinux_2_34_aarch64"
+  curl -fL --retry 3 --max-time 600 -o "/tmp/${whl}-a3.whl" \
+    "https://mirrors.huaweicloud.com/ascend/repos/pypi/variant/vllm-ascend/${whl}-a3.whl"
+  mv "/tmp/${whl}-a3.whl" "/tmp/${whl}.whl"
+  python -m pip install --retries 3 --force-reinstall --no-deps "/tmp/${whl}.whl"
+fi
 python -m pip install --retries 3 'numpy>=2,<2.3'
 python -m pip install --retries 3 --force-reinstall --no-deps --only-binary=triton-ascend \
   --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
