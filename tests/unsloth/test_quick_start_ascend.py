@@ -49,6 +49,31 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
         os.environ['PATH'] = f'{path_dirs}:{current_path}'
         os.environ.setdefault('ASCEND_RT_VISIBLE_DEVICES', '0')
 
+        # A3 runners reach Hugging Face only through the mirror (direct
+        # access returns 503); A2 dials huggingface.co directly. The doc
+        # pulls Qwen3.5-0.8B and Qwen3-0.6B through the HF hub. Xet off on
+        # A3: its data plane lives on cas-bridge.xethub.hf.co, outside
+        # HF_ENDPOINT, and the redirected HEAD there carries no
+        # Content-Length - snapshot_download refuses any file whose size it
+        # cannot read.
+        if os.environ.get('MACHINE_TYPE') == 'a3':
+            os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
+            os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+            # The engine pins PIP_INDEX_URL to repo.huaweicloud.com. On the
+            # A3 pool that hostname serves a stale copy of the simple index:
+            # nine runs failed on ``unsloth_zoo>=2026.12.5`` while the A2 leg
+            # installed 2026.12.5 from the same repo, and a diagnostic showed
+            # both repo.huaweicloud.com and pypi.org returning the same
+            # 132032-byte page without 2026.12.5. mirrors.huaweicloud.com is
+            # the other hostname for the same repo, is already proven
+            # reachable from this pool (the doc's own triton-ascend install
+            # uses it), and serves a copy that does list 2026.12.5. The doc's
+            # failing install passes --extra-index-url but no --index-url, so
+            # PIP_INDEX_URL is the lever that applies to it.
+            os.environ['PIP_INDEX_URL'] = (
+                'https://mirrors.huaweicloud.com/repository/pypi/simple'
+            )
+
         if os.path.isfile(cls._CANN_SET_ENV):
             merged = subprocess.run(
                 ['bash', '-c', f'source {cls._CANN_SET_ENV} >/dev/null 2>&1; env'],
