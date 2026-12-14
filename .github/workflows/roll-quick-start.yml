@@ -34,11 +34,23 @@ jobs:
       container_options: >-
         --shm-size=32g
         --volume=/data/ci-cache/modelscope/roll:/root/.cache/modelscope
+        --volume=/data/ci-cache/ccache/roll/a2:/root/.cache/ccache
       timeout_minutes: 240
       upstream_repo: alibaba/ROLL
       doc_url: https://api.github.com/repos/${{ github.repository }}/contents/sources/roll/quick_start.md?ref=${{ github.sha }}
       doc_path: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/sources/roll/quick_start.md
-      test_command: python -m unittest tests.roll.test_quick_start_ascend -v 2>&1
+      test_command: &roll_test |
+        if command -v ccache >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends ccache); then
+          export CCACHE_DIR=/root/.cache/ccache
+          export CCACHE_COMPILERCHECK=content
+          export CMAKE_C_COMPILER_LAUNCHER=ccache
+          export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ccache --show-stats
+          trap 'ccache --show-stats' EXIT
+        else
+          echo "::warning::Could not install ccache. Building without compiler caching."
+        fi
+        python -m unittest tests.roll.test_quick_start_ascend -v 2>&1
 
   qs-a3:
     uses: ./.github/workflows/quick-start-template.yml
@@ -50,11 +62,12 @@ jobs:
       container_options: >-
         --shm-size=32g
         --volume=/data/ci-cache/modelscope/roll:/root/.cache/modelscope
+        --volume=/data/ci-cache/ccache/roll/a3:/root/.cache/ccache
       timeout_minutes: 240
       upstream_repo: alibaba/ROLL
       doc_url: https://api.github.com/repos/${{ github.repository }}/contents/sources/roll/quick_start.md?ref=${{ github.sha }}
       doc_path: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/sources/roll/quick_start.md
-      test_command: python -m unittest tests.roll.test_quick_start_ascend -v 2>&1
+      test_command: *roll_test
 
   merge:
     needs: [qs-a2, qs-a3]
