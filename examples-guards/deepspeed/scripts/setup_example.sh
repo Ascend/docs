@@ -16,29 +16,13 @@ export PIP_CONSTRAINT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/constrai
 
 ASCEND_PIP_INDEX=https://repo.huaweicloud.com/ascend/repos/pypi
 FALLBACK_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
-CLUSTER_PIP_HOST=cache-service.nginx-pypi-cache.svc.cluster.local
-export CLUSTER_PIP_INDEX="http://${CLUSTER_PIP_HOST}/pypi/simple"
 
 pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
 select_pip_index() {
-  if python -c "
-import urllib.error
-import urllib.request
-try:
-    urllib.request.urlopen('${CLUSTER_PIP_INDEX}', timeout=3)
-except urllib.error.HTTPError:
-    pass
-" 2>/dev/null; then
-    export PIP_INDEX_URL="$CLUSTER_PIP_INDEX"
-    export PIP_TRUSTED_HOST="$CLUSTER_PIP_HOST"
-  else
-    export PIP_INDEX_URL="$FALLBACK_PIP_INDEX"
-    unset PIP_TRUSTED_HOST
-  fi
-  echo "pip index: $PIP_INDEX_URL"
+  export PIP_INDEX_URL="${PIP_INDEX_URL:-$FALLBACK_PIP_INDEX}"
 }
 
 ensure_torch_stack() {
@@ -71,9 +55,6 @@ print('DeepSpeed version:', deepspeed.__version__)
   python -m pip install mpi4py
 }
 
-# Download models from ModelScope and expose their local paths to the run step
-# via GITHUB_ENV (same pattern as examples-guards/trl). overlay_args reference these
-# variables so examples receive concrete local directories.
 ms_download_models() {
   # modelscope>=1.38 splits hub code into modelscope-hub; pin the last pre-split
   # release because the runner mirror may only expose an older hub for the latest wheel.
@@ -87,7 +68,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from modelscope import snapshot_download
+from transformers import AutoTokenizer
 from safetensors import safe_open
 
 
@@ -95,7 +76,7 @@ def validate_snapshot(local):
     root = Path(local)
     if not (root / 'config.json').is_file():
         raise RuntimeError(f'model config missing: {root}')
-    json.loads((root / 'config.json').read_text())
+    config = json.loads((root / 'config.json').read_text())
     shards = sorted(root.glob('*.safetensors'))
     index = root / 'model.safetensors.index.json'
     if index.is_file():
@@ -106,37 +87,110 @@ def validate_snapshot(local):
         with safe_open(str(shard), framework='np') as weights:
             if not list(weights.keys()):
                 raise RuntimeError(f'empty model safetensors: {shard}')
-    if not shards and not list(root.glob('pytorch_model*.bin')):
+    if not shards and not (root / 'pytorch_model.bin').is_file():
         raise RuntimeError(f'no PyTorch model weights: {root}')
+    AutoTokenizer.from_pretrained(root, local_files_only=True)
+    if config.get('model_type') == 'wav2vec2' and not (root / 'preprocessor_config.json').is_file():
+        raise ValueError('missing audio processor')
     print(f'validated model assets: {root}, {len(shards)} safetensors shard(s)', flush=True)
 
 
-# A shared snapshot can change after validation while another job downloads
-# into it. Keep every model in this setup's private cache through the run step.
-MODEL_CACHE = tempfile.mkdtemp(prefix='deepspeed-modelscope-', dir='/tmp')
-print('private ModelScope cache:', MODEL_CACHE, flush=True)
-for pair in sys.argv[1:]:
-    env_name, model_id = pair.split("=", 1)
-    cache = MODEL_CACHE
-    ignored = ['*.h5', '*.msgpack', '*.onnx', '*.ot', '*.ckpt', '*.tflite']
-    # This mirror contains safetensors; don't fetch its redundant .bin weights.
-    if model_id == 'AI-ModelScope/bert-base-cased':
+patterns = [
+    'model_index.json', 'feature_extractor/preprocessor_config.json',
+    'scheduler/scheduler_config.json', 'tokenizer/*',
+    'text_encoder/config.json', 'text_encoder/model.safetensors',
+    'unet/config.json', 'unet/diffusion_pytorch_model.safetensors',
+    'vae/config.json', 'vae/diffusion_pytorch_model.safetensors',
+    'safety_checker/config.json', 'safety_checker/model.safetensors',
+]
+required = [name for name in patterns if '*' not in name]
+required += ['tokenizer/vocab.json', 'tokenizer/merges.txt', 'tokenizer/tokenizer_config.json']
+
+
+def validate_components(local):
+    for name in required:
+        asset = Path(local) / name
+        if not asset.is_file() or not asset.stat().st_size:
+            raise RuntimeError(f'SD15 complete local Diffusers asset missing: {asset}')
+        if asset.suffix == '.json':
+            json.loads(asset.read_text())
+        elif asset.suffix == '.safetensors':
+            with safe_open(str(asset), framework='np') as weights:
+                if not list(weights.keys()):
+                    raise RuntimeError(f'SD15 empty component weights: {asset}')
+    print('validated SD15 tokenizer and all four weight components:', local, flush=True)
+
+
+ALIASES = {
+    'AI-ModelScope/bert-base-cased': 'google-bert/bert-base-cased',
+    'AI-ModelScope/bert-large-cased': 'google-bert/bert-large-cased',
+    'AI-ModelScope/bert-large-uncased': 'google-bert/bert-large-uncased',
+    'AI-ModelScope/distilbert-base-uncased': 'distilbert/distilbert-base-uncased',
+    'AI-ModelScope/roberta-large': 'FacebookAI/roberta-large',
+    'AI-ModelScope/t5-base': 'google-t5/t5-base',
+    'AI-ModelScope/wav2vec2-base-960h': 'facebook/wav2vec2-base-960h',
+    'AI-ModelScope/stable-diffusion-v1-5': 'stable-diffusion-v1-5/stable-diffusion-v1-5',
+    'AI-ModelScope/gpt2': 'openai-community/gpt2',
+    'AI-ModelScope/gpt2-medium': 'openai-community/gpt2-medium',
+    'AI-ModelScope/gpt2-large': 'openai-community/gpt2-large',
+}
+
+
+def cached_models(model_id):
+    cache = Path('/root/.cache')
+    ms = cache / 'modelscope/hub/models'
+    hf = cache / 'huggingface/hub'
+    for repo in dict.fromkeys((model_id, ALIASES.get(model_id, model_id))):
+        org, name = repo.split('/')
+        for folder in dict.fromkeys((name, name.replace('.', '___'))):
+            yield ms, ms / org / folder
+        snapshots = hf / ('models--' + repo.replace('/', '--')) / 'snapshots'
+        if snapshots.resolve().is_relative_to(hf):
+            for candidate in sorted(snapshots.glob('*')):
+                yield hf, candidate
+
+
+def resolve_model(model_id, sd15):
+    validate = validate_components if sd15 else validate_snapshot
+    for root, candidate in cached_models(model_id):
+        if not candidate.is_dir() or not candidate.resolve().is_relative_to(root):
+            continue
+        try:
+            for entry in candidate.rglob('*'):
+                if entry.is_symlink() and not entry.resolve().is_relative_to(root):
+                    raise ValueError(f'link outside model cache: {entry.name}')
+            validate(candidate)
+        except Exception as exc:
+            print(f'Unusable {candidate}: {exc}', flush=True)
+            continue
+        print(f'Using cluster cache: {candidate}', flush=True)
+        return candidate
+
+    from modelscope import snapshot_download
+
+    cache = tempfile.mkdtemp(prefix='deepspeed-modelscope-', dir='/tmp')
+    print(f'Cache miss for {model_id}, downloading to {cache}', flush=True)
+    ignored = ['*.h5', '*.msgpack', '*.onnx', '*.ot', '*.ckpt', '*.tflite', 'original/*', 'onnx/*']
+    if model_id in ('AI-ModelScope/bert-base-cased', 'AI-ModelScope/bert-large-uncased',
+                    'AI-ModelScope/gpt2-medium', 'AI-ModelScope/gpt2-large', 'openai-community/gpt2-xl'):
         ignored.append('*.bin')
+    filters = {'allow_patterns': patterns} if sd15 else {'ignore_patterns': ignored}
     for attempt in range(3):
         try:
-            local = snapshot_download(model_id, cache_dir=cache,
-                                      ignore_file_pattern=ignored, max_workers=2,
-                                      enable_file_lock=True)
-            validate_snapshot(local)
-            break
+            local = snapshot_download(model_id, cache_dir=cache, max_workers=2,
+                                      enable_file_lock=True, **filters)
+            validate(local)
+            return local
         except Exception as exc:
             print(f'ModelScope {model_id} attempt {attempt + 1}/3 failed: {exc}', flush=True)
             if attempt == 2:
                 raise
-            # A fresh job-owned cache avoids trusting a corrupt cached shard.
-            # Keep the old files untouched; never purge the runner-wide cache.
-            cache = tempfile.mkdtemp(prefix='deepspeed-modelscope-retry-', dir='/tmp')
             time.sleep(2 * (attempt + 1))
+
+
+for pair in sys.argv[1:]:
+    env_name, model_id = pair.split('=', 1)
+    local = resolve_model(model_id, env_name == 'SD15_PATH')
     with open(os.environ["GITHUB_ENV"], "a") as fh:
         fh.write(f"{env_name}={local}\n")
 PY
@@ -161,47 +215,79 @@ PY
   done
 }
 
-# Redirect the renamed wikitext dataset at interpreter startup without editing
-# the DeepSpeedExamples checkout. The shim is scoped to this CI job through
-# GITHUB_ENV and leaves every other datasets.load_dataset call unchanged.
-install_hello_dataset_shim() {
-  local shim_dir="$GITHUB_WORKSPACE/.ci/deepspeed-sitecustomize"
-  mkdir -p "$shim_dir"
-  cat > "$shim_dir/sitecustomize.py" <<'PY'
-import datasets as _datasets
+prepare_hello_data() {
+  python - <<'PY'
+import os
+import tempfile
+from pathlib import Path
 
-_original_load_dataset = _datasets.load_dataset
+import pyarrow.parquet as pq
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from transformers import AutoTokenizer
 
-
-def _patched_load_dataset(path, *args, **kwargs):
-    if path == "wikitext":
-        path = "Salesforce/wikitext"
-        # The HF mirror rate-limits dataset metadata with HTTP 429 (A3 run
-        # 46392938553). Retry with Retry-After or a linear backoff.
-        import time
-        from huggingface_hub.errors import HfHubHTTPError
-
-        for attempt in range(3):
-            try:
-                return _original_load_dataset(path, *args, **kwargs)
-            except HfHubHTTPError as exc:
-                response = getattr(exc, "response", None)
-                if getattr(response, "status_code", None) != 429 or attempt == 2:
-                    raise
-                try:
-                    wait = float(response.headers.get("Retry-After", ""))
-                except (TypeError, ValueError):
-                    wait = 15.0 * (attempt + 1)
-                wait = max(1.0, min(wait, 120.0))
-                print(f"wikitext metadata rate-limited; retry {attempt + 1}/2 in {wait:.0f}s", flush=True)
-                time.sleep(wait)
-    return _original_load_dataset(path, *args, **kwargs)
+work = Path(tempfile.mkdtemp(prefix='ds-hello-', dir='/tmp'))
+hub = Path('/root/.cache/huggingface/hub')
+session = requests.Session()
+session.mount('https://', HTTPAdapter(max_retries=Retry(
+    total=3, backoff_factor=1, status_forcelist=(429, 502, 503, 504))))
 
 
-_datasets.load_dataset = _patched_load_dataset
+def download(repo, filename):
+    path = work / Path(filename).name
+    url = f'https://hf-mirror.com/{repo}/resolve/main/{filename}'
+    with session.get(url, stream=True, timeout=(10, 120)) as response:
+        response.raise_for_status()
+        with path.open('wb') as handle:
+            for chunk in response.iter_content(1024 * 1024):
+                handle.write(chunk)
+    return path
+
+
+tokenizer = None
+for repo in ('FacebookAI--roberta-base', 'roberta-base'):
+    for folder in sorted((hub / f'models--{repo}' / 'snapshots').glob('*')):
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True)
+            break
+        except (OSError, ValueError, TypeError):
+            continue
+    if tokenizer is not None:
+        break
+if tokenizer is None:
+    for name in ('config.json', 'tokenizer_config.json', 'tokenizer.json', 'vocab.json', 'merges.txt'):
+        download('FacebookAI/roberta-base', name)
+    tokenizer = AutoTokenizer.from_pretrained(work, local_files_only=True)
+tokenizer.save_pretrained(work / 'tokenizer')
+
+filename = 'wikitext-2-v1/train-00000-of-00001.parquet'
+def read_texts(path):
+    with pq.ParquetFile(path) as parquet:
+        texts = next(parquet.iter_batches(batch_size=1024, columns=['text']))
+        if not any(row['text'].strip() for row in texts.to_pylist()):
+            raise ValueError("empty WikiText batch")
+        return texts
+
+for path in sorted((hub / 'datasets--Salesforce--wikitext/snapshots').glob(f'*/{filename}')):
+    try:
+        rows = read_texts(path)
+        print('Using cluster WikiText:', path)
+        break
+    except (OSError, ValueError, StopIteration):
+        continue
+else:
+    path = download('datasets/Salesforce/wikitext', filename)
+    rows = read_texts(path)
+dataset = work / 'wikitext'
+dataset.mkdir()
+with pq.ParquetWriter(dataset / 'train.parquet', rows.schema) as writer:
+    writer.write_batch(rows)
+(dataset / 'README.md').write_text(
+    '---\nconfigs:\n- config_name: wikitext-2-v1\n  data_files:\n  - split: train\n    path: train.parquet\n---\n')
+with open(os.environ['GITHUB_ENV'], 'a') as env:
+    print(f'HELLO_WORK={work}', file=env)
 PY
-  echo "PYTHONPATH=$shim_dir${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
-  echo "installed wikitext runtime redirect in $shim_dir"
 }
 
 # Copy a fixture into the DeepSpeed-Chat data/ dir that local/jsonfile reads.
@@ -248,9 +334,8 @@ setup_deepspeed() {
     python -m pip install "tokenizers>=0.22.0,<0.23" "transformers<5" datasets \
       fire loguru "sh==1.14.2" tqdm pytz tensorboard \
       "torchvision==0.24.0" "pillow>=7.1.0" matplotlib
-  # CIFAR profiles reuse these packages but never load wikitext.
-  if [[ "$PROFILE" == deepspeed ]]; then
-    install_hello_dataset_shim
+  if [[ "${EXAMPLE_PATH:-}" == training/HelloDeepSpeed/* ]]; then
+    prepare_hello_data
   fi
 }
 
@@ -260,7 +345,9 @@ setup_deepspeed() {
 # Toronto download URL. Verify both the archive SHA-256 and torchvision's
 # official per-file MD5 list.
 plant_cifar10() {
-  local data_dir="$EXAMPLES_ROOT/training/cifar/data"
+  local data_dir
+  data_dir="$(mktemp -d /tmp/deepspeed-cifar-XXXXXXXX)"
+  ln -s "$data_dir" "$EXAMPLES_ROOT/training/cifar/data"
   CIFAR10_DATA_DIR="$data_dir" python - <<'PY'
 import hashlib
 import os
@@ -268,6 +355,7 @@ from pathlib import Path
 import time
 import urllib.request
 import zipfile
+import shutil
 
 from torchvision.datasets import CIFAR10
 
@@ -294,7 +382,18 @@ if complete():
     print("CIFAR-10 fixture already passes torchvision integrity checks:", data_dir)
     raise SystemExit(0)
 
+for source in (Path('/root/.cache/torch/vision'), Path('/root/.cache/torch/datasets'),
+               Path('/root/.cache/modelscope/hub/datasets/studyhard1/cifar10-dataset')):
+    cached = source / archive.name
+    if cached.is_file():
+        with cached.open('rb') as handle:
+            if hashlib.file_digest(handle, 'sha256').hexdigest() == EXPECTED_SHA256:
+                shutil.copyfile(cached, archive)
+                print('Using verified cluster CIFAR-10 archive:', cached)
+                break
 for attempt in range(1, 4):
+    if archive.is_file():
+        break
     digest = hashlib.sha256()
     try:
         request = urllib.request.Request(URL, headers={"User-Agent": "cosdt-ci/1.0"})
@@ -955,7 +1054,7 @@ deepspeed_file = Path(deepspeed.__file__).resolve()
 print("runtime torch:", torch.__version__)
 print("runtime torch_npu:", torch_npu.__version__)
 print("runtime deepspeed:", deepspeed.__version__, deepspeed_file)
-if sys.argv[1] in {"ds_cifar", "ds_hf_autotp", "ds_variable_batch", "ds_zenflow", "ds_rac_prune",
+if sys.argv[1] in {"deepspeed", "ds_qwen3_zero3", "ds_autoep_checkpoint", "ds_cifar", "ds_hf_autotp", "ds_variable_batch", "ds_zenflow", "ds_rac_prune",
                   "ds_chat_prompt_eval", "ds_chat_reward_eval", "ds_hf_bench_length", "ds_superoffload",
                   "ds_pin_memory", "ds_zenflow_finetune", "ds_opsd", "ds_finetune_demo",
                   "ds_sd_distil", "ds_opsd_decode", "ds_legacy_inference_bench", "ds_hf_ds_compare",
@@ -1011,7 +1110,7 @@ plant_inference_alias() {
 
 setup_ds_legacy_inference_bench() {
   setup_inference_dependencies
-  case "${EXEC:-${EXAMPLE_PATH:-}}" in
+  case "${EXAMPLE_PATH:-}" in
     benchmarks/inference/bert-bench.py) ms_download_models 'BERT_BASE_CASED_PATH=AI-ModelScope/bert-base-cased' ;;
     benchmarks/inference/gpt-bench.py) ms_download_models 'OPT_125M_PATH=facebook/opt-125m' ;;
     *) echo 'unknown legacy inference benchmark entry' >&2; return 1 ;;
@@ -1208,72 +1307,6 @@ print('finetune demo native local Parquet and labels:', directory, len(dataset))
 PY
 }
 
-download_sd15_ci_model() {
-  install_example_dependencies 'modelscope==1.37.0' safetensors
-  TQDM_MININTERVAL="${TQDM_MININTERVAL:-15}" \
-    MODELSCOPE_DOWNLOAD_PARALLELS=1 MODELSCOPE_ENABLE_DEFAULT_HASH_VALIDATION=true \
-    python - <<'PY'
-import json
-import os
-from pathlib import Path
-import tempfile
-import time
-from modelscope import snapshot_download
-from safetensors import safe_open
-
-# Full Diffusers components, but not duplicate .bin/root .ckpt weights. The
-# final unchanged entry reloads the safety checker when constructing its pipeline.
-patterns = [
-    'model_index.json', 'feature_extractor/preprocessor_config.json',
-    'scheduler/scheduler_config.json', 'tokenizer/*',
-    'text_encoder/config.json', 'text_encoder/model.safetensors',
-    'unet/config.json', 'unet/diffusion_pytorch_model.safetensors',
-    'vae/config.json', 'vae/diffusion_pytorch_model.safetensors',
-    'safety_checker/config.json', 'safety_checker/model.safetensors',
-]
-required = [name for name in patterns if '*' not in name]
-required += ['tokenizer/vocab.json', 'tokenizer/merges.txt', 'tokenizer/tokenizer_config.json']
-
-
-def validate_components(local):
-    for name in required:
-        asset = Path(local) / name
-        if not asset.is_file() or not asset.stat().st_size:
-            raise RuntimeError(f'SD15 complete local Diffusers asset missing: {asset}')
-        if asset.suffix == '.json':
-            json.loads(asset.read_text())
-        elif asset.suffix == '.safetensors':
-            with safe_open(str(asset), framework='np') as weights:
-                if not list(weights.keys()):
-                    raise RuntimeError(f'SD15 empty component weights: {asset}')
-    print('validated SD15 tokenizer and all four weight components:', local, flush=True)
-
-
-cache = tempfile.mkdtemp(prefix='deepspeed-sd15-', dir='/tmp')
-print('private SD15 ModelScope cache:', cache, flush=True)
-for attempt in range(3):
-    try:
-        path = snapshot_download('AI-ModelScope/stable-diffusion-v1-5',
-                                 allow_patterns=patterns, cache_dir=cache,
-                                 enable_file_lock=True, max_workers=2)
-        validate_components(path)
-        break
-    except Exception as exc:
-        print(f'SD15 attempt {attempt + 1}/3 failed: {exc}', flush=True)
-        if attempt == 2:
-            raise
-        cache = tempfile.mkdtemp(prefix='deepspeed-sd15-retry-', dir='/tmp')
-        time.sleep(2 * (attempt + 1))
-with open(os.environ['GITHUB_ENV'], 'a') as handle:
-    handle.write(f'SD15_PATH={path}\n')
-print('complete ModelScope SD15 Diffusers components:', path)
-PY
-  local model_path
-  model_path="$(awk 'index($0,"SD15_PATH=")==1 { value=substr($0,11) } END {print value}' "$GITHUB_ENV")"
-  [[ -d "$model_path" ]] || { echo "SD15 download did not expose a local directory" >&2; return 1; }
-  export SD15_PATH="$model_path"
-}
-
 setup_ds_sd_distil() {
   install_deepspeed_source
   # Teacher UNet is an unwrapped FP32 module. Run the entire recipe in FP32;
@@ -1281,7 +1314,7 @@ setup_ds_sd_distil() {
   install_example_dependencies 'transformers==4.44.2' 'diffusers==0.30.3' \
     'accelerate==1.10.1' 'datasets>=4,<5' 'pillow>=10' 'torchvision==0.24.0' \
     safetensors sentencepiece numpy tensorboard
-  download_sd15_ci_model
+  ms_download_models 'SD15_PATH=AI-ModelScope/stable-diffusion-v1-5'
   python - <<'PY'
 import importlib.util
 import io
@@ -1595,6 +1628,98 @@ PY
 setup_ds_autotune_distilbert() { setup_ds_autotune AI-ModelScope/distilbert-base-uncased text-classification/run_glue.py; }
 setup_ds_autotune_gpt2() { setup_ds_autotune AI-ModelScope/gpt2 language-modeling/run_clm.py; }
 
+setup_ds_autoep_checkpoint() {
+  install_deepspeed_source
+  install_example_dependencies 'transformers==4.46.3' 'accelerate>=1.0,<2' \
+    'datasets==3.6.0' safetensors tiktoken blobfile wandb ninja
+  apt-get install -y build-essential
+  python - "$FIXTURE_DIR/ci_alpaca_16.json" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import requests
+import torch
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+revision = '476b36a473d4467f94469414bef6cee75c9c8172'
+repo = 'moonshotai/Moonlight-16B-A3B'
+assets = {
+    'config.json': '64513a4aa6ffd2337215ea80c880491ad54a180ffb66a53dd9e178c6f8e9f76c',
+    'configuration_deepseek.py': '54f29dd0d56e9a13f639c703e524daa71794e360050012aea3788ad7cfc38b17',
+    'modeling_deepseek.py': 'd213ef2ad5e8608427d27176aeb345add6f74405a346fb2734db8159697ee240',
+    'tiktoken.model': 'b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103',
+    'tokenization_moonshot.py': '11b6c72b07381146bbde5e987e927b134a5a1a7e22741693024237b53dd23557',
+    'tokenizer_config.json': '566eff6d3b862587c620edb402dc76417c582605c79e2c9a4bca333a73f44fcb',
+}
+work = Path(tempfile.mkdtemp(prefix='ds-autoep-', dir='/tmp'))
+model_dir = work / 'moonlight'
+model_dir.mkdir()
+snapshot = Path('/root/.cache/huggingface/hub/models--moonshotai--Moonlight-16B-A3B/snapshots') / revision
+for name, digest in assets.items():
+    file = snapshot / name
+    content = file.read_bytes() if file.is_file() else b''
+    if hashlib.sha256(content).hexdigest() != digest:
+        response = requests.get(f'https://hf-mirror.com/{repo}/resolve/{revision}/{name}', timeout=120)
+        response.raise_for_status()
+        content = response.content
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise SystemExit(f'Moonlight file checksum mismatch: {name}')
+    (model_dir / name).write_bytes(content)
+
+torch.manual_seed(42)
+config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+config.update(dict(num_hidden_layers=2, hidden_size=256, intermediate_size=512,
+                   moe_intermediate_size=128, n_routed_experts=8, num_experts_per_tok=2,
+                   num_attention_heads=4, num_key_value_heads=4, kv_lora_rank=64,
+                   qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=64,
+                   max_position_embeddings=128))
+model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+model.to(torch.bfloat16).save_pretrained(model_dir)
+AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
+rows = json.loads(Path(sys.argv[1]).read_text())
+dataset = work / 'alpaca'
+dataset.mkdir()
+with (dataset / 'train.jsonl').open('w') as handle:
+    for row in rows * 4:
+        print(json.dumps(row), file=handle)
+with open(os.environ['GITHUB_ENV'], 'a') as env:
+    print(f'AUTOEP_WORK={work}', file=env)
+PY
+}
+
+setup_ds_hybrid_rollout() {
+  install_deepspeed_source
+  install_example_dependencies 'transformers==4.57.6' 'accelerate>=1.10.1,<2' safetensors
+  ms_download_models 'OPT_125M_PATH=facebook/opt-125m'
+}
+
+setup_ds_qwen3_zero3() {
+  install_deepspeed_source
+  install_example_dependencies 'transformers==4.57.6' 'accelerate>=1.10.1,<2' ninja
+  apt-get install -y build-essential
+  python - <<'PY'
+import os
+import tempfile
+from transformers import Qwen3Config
+
+directory = tempfile.mkdtemp(prefix='ds-qwen3-', dir='/tmp')
+Qwen3Config(vocab_size=4096, hidden_size=256, intermediate_size=512, num_hidden_layers=2,
+            num_attention_heads=4, num_key_value_heads=2, head_dim=64,
+            bos_token_id=1, eos_token_id=2, max_position_embeddings=128).save_pretrained(directory)
+with open(os.environ['GITHUB_ENV'], 'a') as env:
+    print(f'QWEN3_CONFIG={directory}', file=env)
+PY
+}
+
+setup_ds_autotune_bert_large() { setup_ds_autotune AI-ModelScope/bert-large-uncased text-classification/run_glue.py; }
+setup_ds_autotune_gpt2_medium() { setup_ds_autotune AI-ModelScope/gpt2-medium language-modeling/run_clm.py; }
+setup_ds_autotune_gpt2_large() { setup_ds_autotune AI-ModelScope/gpt2-large language-modeling/run_clm.py; }
+setup_ds_autotune_gpt2_xl() { setup_ds_autotune openai-community/gpt2-xl language-modeling/run_clm.py; }
+
 supported_profiles() {
   declare -F | awk '/^declare -f setup_/ { sub(/^declare -f setup_/, ""); print }' | paste -sd' ' -
 }
@@ -1613,6 +1738,13 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 select_pip_index
+export HF_ENDPOINT=https://hf-mirror.com
+export HF_HOME="$(mktemp -d /tmp/deepspeed-hf-XXXXXXXX)"
+export HF_HUB_CACHE="$HF_HOME/hub"
+export HF_DATASETS_CACHE="$HF_HOME/datasets"
+export HF_MODULES_CACHE="$HF_HOME/modules"
+printf 'HF_ENDPOINT=%s\nHF_HOME=%s\nHF_HUB_CACHE=%s\nHF_DATASETS_CACHE=%s\nHF_MODULES_CACHE=%s\n' \
+  "$HF_ENDPOINT" "$HF_HOME" "$HF_HUB_CACHE" "$HF_DATASETS_CACHE" "$HF_MODULES_CACHE" >> "$GITHUB_ENV"
 # Do not run the training stack installer or its fixed scientific-stack
 # checks for these independently scheduled vLLM image jobs.
 case "$PROFILE" in
