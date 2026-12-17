@@ -1,95 +1,261 @@
 #!/usr/bin/env bash
-# Run one example from a CI working copy of the examples tree.
-# $1 is the manifest entry path. EXEC, when set, names the launchable file
-# relative to the examples root; otherwise path itself must be launchable.
-# Overlay CLI args come from OVERLAY_ARGS (JSON array). Never git add/commit/push.
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "usage: $0 <example-relpath>" >&2
-  exit 2
-fi
-
-EXAMPLE_REL="$1"
-TARGET_ROOT="${TARGET_ROOT:?TARGET_ROOT is required}"
+entry_key="${1:?usage: run_example.sh <example-relpath>}"
 CI_OUTPUT_DIR="${CI_OUTPUT_DIR:?CI_OUTPUT_DIR is required}"
-
-# Examples tree root: split mode sets EXAMPLES_ROOT (the DeepSpeedExamples
-# checkout); non-split it falls back to TARGET_ROOT.
-EXAMPLES_ROOT="${EXAMPLES_ROOT:-$TARGET_ROOT}"
-
-EXAMPLE_PATH="$EXAMPLES_ROOT/$EXAMPLE_REL"
-if [[ ! -e "$EXAMPLE_PATH" ]]; then
-  echo "example not found: $EXAMPLE_PATH" >&2
-  exit 1
-fi
-
-# Resolve the launchable file: EXEC (relative to the examples root) when set,
-# otherwise path itself.
-if [[ -n "${EXEC:-}" ]]; then
-  LAUNCH_PATH="$EXAMPLES_ROOT/$EXEC"
-else
-  LAUNCH_PATH="$EXAMPLE_PATH"
-fi
-if [[ ! -f "$LAUNCH_PATH" ]]; then
-  echo "launchable file not found: $LAUNCH_PATH" >&2
-  exit 1
-fi
+EXAMPLES_ROOT="${EXAMPLES_ROOT:-${TARGET_ROOT:?TARGET_ROOT is required}}"
+LAUNCH_PATH="$EXAMPLES_ROOT/$entry_key"
+[[ -f "$LAUNCH_PATH" ]] || { echo "missing example: $entry_key" >&2; exit 1; }
 
 mkdir -p "$CI_OUTPUT_DIR"
-
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export PYTHONUNBUFFERED=1
+export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+export CI_OUTPUT_DIR
+PYTHON=python3
+command -v python3 >/dev/null 2>&1 || PYTHON=python
 
-if command -v python3 >/dev/null 2>&1; then
-  PYTHON=python3
-else
-  PYTHON=python
-fi
+example_args() {
+  case "$entry_key" in
+    training/HelloDeepSpeed/run_ds.sh)
+      EXTRA_ARGS=(
+        --num_layers 2 --num_heads 2 --h_dim 64 --ff_dim 128 --batch_size 2
+        --num_iterations 10 --log_every 5 --dtype bf16
+      )
+      ;;
+    applications/DeepSpeed-Chat/training/step1_supervised_finetuning/main.py)
+      EXTRA_ARGS=(
+        --model_name_or_path "${OPT_125M_PATH}" --data_path local/jsonfile
+        --num_train_epochs 1 --per_device_train_batch_size 4 --per_device_eval_batch_size 4
+        --max_seq_len 128 --zero_stage 2 --dtype bf16 --print_loss --deepspeed
+        --output_dir "${CI_OUTPUT_DIR}"
+      )
+      ;;
+    applications/DeepSpeed-Chat/training/step2_reward_model_finetuning/main.py)
+      EXTRA_ARGS=(
+        --model_name_or_path "${OPT_125M_PATH}" --data_path local/jsonfile
+        --num_train_epochs 1 --per_device_train_batch_size 4 --per_device_eval_batch_size 4
+        --max_seq_len 128 --zero_stage 2 --dtype bf16 --deepspeed
+        --output_dir "${CI_OUTPUT_DIR}"
+      )
+      ;;
+    applications/DeepSpeed-Chat/training/step2_dpo_finetuning/main.py)
+      EXTRA_ARGS=(
+        --model_name_or_path "${OPT_125M_PATH}" --data_path local/jsonfile
+        --num_train_epochs 1 --per_device_train_batch_size 2 --per_device_eval_batch_size 2
+        --max_seq_len 128 --zero_stage 2 --dtype bf16 --beta 0.1 --deepspeed
+        --output_dir "${CI_OUTPUT_DIR}"
+      )
+      ;;
+    applications/DeepSpeed-Chat/training/step3_rlhf_finetuning/main.py)
+      EXTRA_ARGS=(
+        --actor_model_name_or_path "${OPT_125M_PATH}"
+        --critic_model_name_or_path "${OPT_125M_PATH}" --data_path local/jsonfile
+        --enable_test_mode --test_stop_step 5 --actor_zero_stage 2 --critic_zero_stage 2
+        --dtype bf16 --deepspeed
+      )
+      ;;
+    inference/huggingface/text-generation/inference-test.py)
+      EXTRA_ARGS=(--model "${OPT_125M_PATH}" --hf_baseline --dtype float32 --max_new_tokens 8)
+      ;;
+    training/cifar/run_ds.sh|\
+    training/cifar/run_ds_moe.sh|\
+    training/cifar/run_ds_prmoe.sh)
+      EXTRA_ARGS=(--epochs 1 --log-interval 50 --dtype bf16 --stage 0)
+      ;;
+    training/offload_states/offload_states.py)
+      EXTRA_ARGS=(--hidden_dim 1024 --nlayers 2)
+      ;;
+    training/autotp_equivalence/train.py)
+      EXTRA_ARGS=(
+        --model_name_or_path "${QWEN3_06B_PATH}" --steps 5 --seq_len 32 --micro_batch_size 1
+        --log_every 1
+      )
+      ;;
+    training/tensor_parallel/hf_integration/train.py)
+      EXTRA_ARGS=(
+        --model_name_or_path "${OPT_125M_PATH}" --data_path "${ALPACA_CI_PATH}"
+        --output_dir "${CI_OUTPUT_DIR}/hf-autotp" --max_steps 3 --model_max_length 128
+        --per_device_train_batch_size 1 --gradient_accumulation_steps 1 --learning_rate 2e-5
+        --warmup_steps 2 --logging_steps 1 --eval_strategy no --save_strategy no
+        --report_to none --bf16 True --tf32 False --gradient_checkpointing False
+        --dataloader_pin_memory False --dataloader_num_workers 0
+      )
+      ;;
+    training/data_efficiency/variable_batch_size_and_lr/variable_batch_size_and_lr_example.py)
+      EXTRA_ARGS=(--pipeline-num-stages 0)
+      ;;
+    training/DeepSpeed-ZenFlow/benchmark/zf_benchmark.py)
+      EXTRA_ARGS=(
+        --hidden_dim 256 --nlayers 2 --iteration 3 --dtype torch.bfloat16 --pin_memory_opts 0
+        --topk_ratios 0.1 --update_intervals 2 --overlap_steps 0
+      )
+      ;;
+    compression/reasoning_aware_compression/prune.py)
+      EXTRA_ARGS=(
+        --model "${OPT_125M_PATH}" --device npu --dtype float32 --pruning-method wanda
+        --calibration prompt --dataset "${RAC_CI_PATH}" --prompt-column prompt
+        --no-chat-template --nsamples 4 --seqlen 32 --batch-size 1 --scope all
+        --layer-thirds 1 --sparsity 0.5 --output "${CI_OUTPUT_DIR}/rac-pruned" --save-report
+      )
+      ;;
+    applications/DeepSpeed-Chat/training/step1_supervised_finetuning/prompt_eval.py)
+      EXTRA_ARGS=(
+        --model_name_or_path_baseline "${OPT_125M_PATH}"
+        --model_name_or_path_finetune "${CI_OUTPUT_DIR}/prompt-eval-sft" --max_new_tokens 8
+        --language English
+      )
+      ;;
+    applications/DeepSpeed-Chat/training/step2_reward_model_finetuning/rw_eval.py)
+      EXTRA_ARGS=(--model_name_or_path "${OPT_125M_PATH}" --num_padding_at_beginning 1)
+      ;;
+    training/tensor_parallel/hf_integration/train_bench_length.py)
+      EXTRA_ARGS=(
+        --model_name_or_path "${OPT_125M_PATH}" --data_path "${ALPACA_CI_PATH}"
+        --output_dir "${CI_OUTPUT_DIR}/hf-bench-length" --max_steps 3 --model_max_length 128
+        --per_device_train_batch_size 1 --gradient_accumulation_steps 1 --learning_rate 2e-5
+        --warmup_steps 2 --logging_steps 1 --eval_strategy no --save_strategy no
+        --report_to none --bf16 True --tf32 False --gradient_checkpointing False
+        --dataloader_pin_memory False --dataloader_num_workers 0
+      )
+      ;;
+    training/DeepSpeed-SuperOffload/finetune_zero3.py)
+      EXTRA_ARGS=(
+        --model_name "${OPT_125M_PATH}" --dataset_name "${ALPACA_DATASET_DIR}" --lr 0.001
+        --batch_size 1 --num_train_epochs 1 --max_length 128 --bench_steps 3 --warmup_steps 1
+        --attn_implementation eager --output_dir "${CI_OUTPUT_DIR}/superoffload"
+      )
+      ;;
+    benchmarks/pin_memory/model_tensor_offload/bench.py)
+      EXTRA_ARGS=(--hidden 4 --layers 2 --batch 1 --seq 16 --steps 3 --warmup 1 --zero-stage 3)
+      ;;
+    benchmarks/pin_memory/activation_offload/bench.py)
+      EXTRA_ARGS=(--hidden 64 --layers 2 --batch 1 --seq 32 --steps 3 --warmup 1)
+      ;;
+    benchmarks/pin_memory/h2d_d2h/bench.py)
+      EXTRA_ARGS=(--sizes-mib 1 --warmup 1 --iters 3 --skip-native-register)
+      ;;
+    training/DeepSpeed-ZenFlow/finetuning/finetune_llama.py)
+      EXTRA_ARGS=(
+        --model_name "${OPT_125M_PATH}" --lr 0.00002 --batch_size 1 --num_train_epochs 1
+        --output_dir "${CI_OUTPUT_DIR}/zenflow-finetune-checkpoint"
+      )
+      ;;
+    deepnvme/ds_io/ds_io_sweep.sh|\
+    training/opsd/main.py|\
+    training/opsd/test_student_autotp_zero3.py|\
+    training/opsd/test_teacher_autotp_zero3.py|\
+    inference/huggingface/fill-mask/test-bert.py|\
+    inference/huggingface/fill-mask/test-electra.py|\
+    inference/huggingface/fill-mask/test-roberta.py|\
+    inference/huggingface/translation/test-t5-base.py|\
+    inference/huggingface/automatic-speech-recognition/test-wav2vec2.py|\
+    training/deepspeed_finetune_demo/run_autoep_affine_ir_checkpoint_experiment.sh)
+      EXTRA_ARGS=()
+      ;;
+    benchmarks/inference/bert-bench.py)
+      EXTRA_ARGS=(--model "${BERT_BASE_CASED_PATH}" --deepspeed --dtype fp32 --trials 4)
+      ;;
+    benchmarks/inference/gpt-bench.py)
+      EXTRA_ARGS=(--model "${OPT_125M_PATH}" --deepspeed --dtype fp32 --max-tokens 8 --trials 4)
+      ;;
+    inference/huggingface/text-generation/ds-hf-compare.py)
+      EXTRA_ARGS=(
+        --model "${OPT_125M_PATH}" --dtype float32 --num_inputs 2 --min_length 12
+        --max_length 16 --print_outputs
+      )
+      ;;
+    training/deepspeed_finetune_demo/finetune_llama.py)
+      EXTRA_ARGS=(
+        --model_name "${SMOLLM2_135M_PATH}" --dataset_name "${ALPACA_FINETUNE_DIR}"
+        --batch_size 2 --num_train_epochs 1 --max_length 128 --max_steps 3 --eval_steps 0
+        --checkpoint_steps 0 --output_dir "${CI_OUTPUT_DIR}/finetune-demo"
+      )
+      ;;
+    training/stable_diffusion/train_sd_distil_lora.py)
+      EXTRA_ARGS=(
+        --pretrained_model_name_or_path "${SD15_PATH}"
+        --default_prompt 'a colorful geometric shape' --resolution 64 --center_crop
+        --train_batch_size 1 --gradient_accumulation_steps 1 --max_train_steps 3
+        --learning_rate 0.000005 --lr_scheduler constant --lr_warmup_steps 0
+        --mixed_precision no --report_to tensorboard --checkpointing_steps 1000
+        --dataloader_num_workers 0 --seed 42 --output_dir "${CI_OUTPUT_DIR}/sd-distil"
+      )
+      ;;
+    training/opsd/benchmarks/bench_decode_1p1r.py)
+      EXTRA_ARGS=(
+        --model "${QWEN3_06B_PATH}" --prompt-len 16 --max-new-tokens 4 --num-warmup 1
+        --num-iters 2
+      )
+      ;;
+    training/deepspeed_finetune_demo/evaluate/gsm8k/gen_gsm8k.py)
+      EXTRA_ARGS=(
+        --model "${VLLM_CI_MODEL_PATH}" --output "${CI_OUTPUT_DIR}/gsm8k" --tp 1
+        --max_new_tokens 16
+      )
+      ;;
+    training/deepspeed_finetune_demo/evaluate/mmlu/gen_mmlu.py)
+      EXTRA_ARGS=(--model "${VLLM_CI_MODEL_PATH}" --output "${CI_OUTPUT_DIR}/mmlu" --tp 1)
+      ;;
+    compression/reasoning_aware_compression/collect_traces.py)
+      EXTRA_ARGS=(
+        --backend vllm --model "${VLLM_CI_MODEL_PATH}" --dataset "${RAC_CI_PATH}"
+        --prompt-column prompt --max-prompts 8 --trace-tokens 1024 --max-new-tokens 16
+        --batch-size 2 --output "${CI_OUTPUT_DIR}/rac-traces.jsonl"
+      )
+      ;;
+    benchmarks/inference/mii/run_benchmark.py)
+      EXTRA_ARGS=(
+        --backend openai --model ci-model --num_clients 1 --num_requests 4
+        --max_prompt_length 64 --mean_prompt_length 32 --mean_max_new_tokens 16
+        --prompt_length_var 0 --max_new_tokens_var 0 --warmup 0
+        --out_json_dir "${CI_OUTPUT_DIR}/benchmark"
+      )
+      ;;
+    benchmarks/inference/deepspeedometer/src/deepspeedometer/benchmark_runner.py)
+      EXTRA_ARGS=(
+        --api openai --model ci-model --num_clients 1 --min_requests 4
+        --num_requests_per_client 4 --warmup_requests 0 --max_prompt_length 64
+        --prompt_length 32 --max_new_tokens 16 --prompt_length_var 0 --max_new_tokens_var 0
+        --result_dir "${CI_OUTPUT_DIR}/benchmark"
+      )
+      ;;
+    training/autotuning/hf/*/test_tune.sh)
+      EXTRA_ARGS=(tune)
+      ;;
+    training/HelloDeepSpeed/train_bert.py)
+      EXTRA_ARGS=(
+        --num_layers 2 --num_heads 2 --h_dim 64 --ff_dim 128 --batch_size 2
+        --num_iterations 10 --log_every 5 --local_rank 0 --max_seq_length 128
+        --checkpoint_dir "${CI_OUTPUT_DIR}/baseline"
+      )
+      ;;
+    benchmarks/pin_memory/cpu_pin/bench.py)
+      EXTRA_ARGS=(--numel 65536)
+      ;;
+    benchmarks/pin_memory/grad_offload/bench.py)
+      EXTRA_ARGS=(--hidden 4 --layers 2 --batch 1 --seq 16 --steps 3 --warmup 1)
+      ;;
+    training/sdma_allgather/train_qwen3_zero3.py)
+      EXTRA_ARGS=(
+        --model_name "${QWEN3_CONFIG}" --num_layers 2 --seq_length 64 --batch_size 1
+        --num_steps 4 --warmup_steps 1 --log_interval 1 --dataset synthetic
+        --ds_config ds_config_zero3.json
+      )
+      ;;
 
-expand_overlay() {
-  "$PYTHON" - <<'PY'
-import json
-import os
-import shlex
-
-raw = os.environ.get('OVERLAY_ARGS', '').strip()
-if not raw or raw in ('null', '""'):
-    raise SystemExit(0)
-try:
-    items = json.loads(raw)
-except json.JSONDecodeError as exc:
-    raise SystemExit(f'OVERLAY_ARGS is not valid JSON: {exc}') from exc
-if items in (None, ''):
-    raise SystemExit(0)
-if not isinstance(items, list):
-    raise SystemExit(
-        f'OVERLAY_ARGS must be a JSON array, got {type(items).__name__}')
-tokens = []
-for item in items:
-    if not isinstance(item, str):
-        raise SystemExit(
-            f'OVERLAY_ARGS items must be strings, got {type(item).__name__}')
-    tokens.extend(shlex.split(os.path.expandvars(item), posix=True))
-print(' '.join(shlex.quote(token) for token in tokens))
-PY
+    *) echo "unknown DeepSpeed example: $entry_key" >&2; exit 1 ;;
+  esac
 }
 
-eval "EXTRA_ARGS=( $(expand_overlay) )"
-
-echo "running $LAUNCH_PATH with ${#EXTRA_ARGS[@]} overlay args"
-if ((${#EXTRA_ARGS[@]})); then
-  printf 'overlay arg: %q\n' "${EXTRA_ARGS[@]}"
+example_args
+if [[ "$entry_key" == training/HelloDeepSpeed/* ]]; then
+  EXTRA_ARGS+=(--tokenizer "$HELLO_WORK/tokenizer")
+  ln -s "$HELLO_WORK/wikitext" "$(dirname "$LAUNCH_PATH")/wikitext"
+  export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
 fi
-
+echo "running $entry_key with ${#EXTRA_ARGS[@]} arguments"
 cd "$(dirname "$LAUNCH_PATH")"
-export CI_OUTPUT_DIR
-export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-
-entry_key="${EXEC:-$EXAMPLE_REL}"
-if [[ "$entry_key" == benchmarks/opsd/benchmark_hybrid_engine_rollout.py ]]; then
-  echo 'unsupported: native NPU softmax_context interface mismatch (Run #30); upstream fix required' >&2
-  exit 2
-fi
 
 require_visible_devices() {
   local required="$1"
@@ -147,13 +313,13 @@ run_cifar_moe() (
   require_visible_devices 2 '0,1'
   export TORCH_COMPILE_DISABLE=1
   export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 2)"
-  echo "running upstream run_ds_moe.sh on devices $ASCEND_RT_VISIBLE_DEVICES"
+  echo "running upstream $entry_key on devices $ASCEND_RT_VISIBLE_DEVICES"
 
   deepspeed() {
     local -a args=(--master_port "$(master_port_for 2)")
     local arg
     for arg in "$@"; do
-      if [[ "${LAUNCHER:-}" == deepspeed-no-core-binding && "$arg" == --bind_cores_to_rank ]]; then
+      if [[ "$arg" == --bind_cores_to_rank ]]; then
         echo "skipping upstream CPU core binding for the CI runner"
         continue
       fi
@@ -163,6 +329,114 @@ run_cifar_moe() (
   }
 
   source "$LAUNCH_PATH"
+)
+
+run_aio_sweep() (
+  require_visible_devices 8 '0,1,2,3,4,5,6,7'
+  export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 8)"
+  ulimit -Sl "$(ulimit -Hl)"
+  local work op logs log latest status
+  local -a results
+  shopt -s nullglob
+  work="$(mktemp -d /tmp/deepspeed-aio-XXXXXXXX)"
+  # The upstream sweep skips job counts below the number of folders.
+  mkdir "$work"/nvme{0..7}
+  for op in write read; do
+    logs="$CI_OUTPUT_DIR/aio/$op"
+    mkdir -p "$logs"
+    echo "DeepNVMe $op on 8 NPUs (32 configurations)"
+    # The upstream loop redirects each ds_io command to its own log.
+    timeout --kill-after=30s 90m bash -e "$LAUNCH_PATH" "$op" gpu "$work/nvme" "$logs" || {
+      status=$?
+      echo "DeepNVMe $op sweep failed (exit $status)" >&2
+      latest=''
+      for log in "$logs"/*.txt; do
+        if [[ -f "$log" && "$log" -nt "$latest" ]]; then latest="$log"; fi
+      done
+      if [[ -n "$latest" ]]; then tail -n 40 "$latest" >&2; fi
+      exit "$status"
+    }
+    results=("$logs"/*_p8_*.txt)
+    if (( ${#results[@]} != 32 )); then
+      echo "Expected 32 DeepNVMe $op results on 8 NPUs, found ${#results[@]}" >&2
+      exit 1
+    fi
+    for log in "${results[@]}"; do
+      grep -F "E2E ${op^} Speed =" "$log" || {
+        echo "Missing DeepNVMe $op result in $log" >&2
+        tail -n 40 "$log" >&2
+        exit 1
+      }
+    done
+  done
+)
+
+print_failure_logs() {
+  local status="$1" log
+  shift
+  if (( status == 0 )); then return 0; fi
+  echo "$entry_key failed (exit $status)" >&2
+  for log in "$@"; do
+    [[ -f "$log" && ! -L "$log" ]] || continue
+    printf '\n::group::%s\n' "$log"
+    cat -- "$log" || echo "Could not read $log"
+    printf '\n::endgroup::\n'
+  done >&2
+}
+
+finish_autoep() {
+  local status="$1" log
+  if (( status != 0 )); then
+    df -h "$OUTPUT_ROOT" "$AUTOEP_WORK" >&2 || true
+    if [[ -d "$OUTPUT_ROOT/native_50" ]]; then
+      du -sh "$OUTPUT_ROOT/native_50" >&2 || true
+    fi
+    # Print the failing stage first in case the runner truncates the full logs.
+    local -a logs=("$OUTPUT_ROOT"/{universal_resume_100,convert_universal,native_resume_100,native_50,baseline_100}.log)
+    for log in "${logs[@]}"; do
+      [[ -s "$log" && ! -L "$log" ]] || continue
+      echo "Last AutoEP stage: $log" >&2
+      tail -n 200 "$log" >&2 || true
+      break
+    done
+    print_failure_logs "$status" "${logs[@]}" "$AUTOEP_WORK/pytorch_log.txt"
+  fi
+  if [[ -n "${RUNNER_TEMP:-}" && "$OUTPUT_ROOT" == "$RUNNER_TEMP"/ds-autoep-???????? ]]; then
+    rm -rf -- "$OUTPUT_ROOT" || echo "Could not clean up $OUTPUT_ROOT" >&2
+  fi
+  exit "$status"
+}
+
+run_autotune() (
+  require_visible_devices 1 '0'
+  : "${AUTOTUNE_WORK:?autotuning setup is required}"
+  export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)"
+  # test_tune.sh looks for the Transformers examples under ~/projects.
+  export HOME="$AUTOTUNE_WORK"
+  export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_EVALUATE_OFFLINE=1
+  export HF_DATASETS_DISABLE_PROGRESS_BARS=1
+  cd "$AUTOTUNE_WORK/case"
+  trap 'print_failure_logs "$?" autotuning_results/*/stderr.log autotuning_results/*/stdout.log' EXIT
+  deepspeed() {
+    local -a args=(--hostfile "$AUTOTUNE_WORK/hostfile" --master_port "$(master_port_for 132)")
+    while (( $# )); do
+      case "$1" in
+        --num_gpus=*) args+=(--num_gpus=1) ;;
+        --per_device_train_batch_size) args+=("$1" 1); shift ;;
+        --max_steps) args+=("$1" 10); shift ;;
+        *) args+=("$1") ;;
+      esac
+      shift
+    done
+    command deepspeed "${args[@]}" --max_train_samples 1024 --max_eval_samples 64 --report_to none
+  }
+  source "$LAUNCH_PATH" "${EXTRA_ARGS[@]}" 2>&1 | tee "$CI_OUTPUT_DIR/autotuning.log"
+  # run_after_tuning waits for the final launcher without checking its return code.
+  if [[ ! -s autotuning_results/ds_config_optimal.json ]] ||
+      ! grep -Fq 'Autotuning: done with running current ds config.' "$CI_OUTPUT_DIR/autotuning.log"; then
+    echo 'Missing optimal configuration or completed tuning run' >&2
+    exit 1
+  fi
 )
 
 run_hello_deepspeed() (
@@ -174,7 +448,7 @@ run_hello_deepspeed() (
     local -a args=(--master_port "$(master_port_for 1)")
     local arg
     for arg in "$@"; do
-      if [[ "${LAUNCHER:-}" == deepspeed-no-core-binding && "$arg" == --bind_cores_to_rank ]]; then
+      if [[ "$arg" == --bind_cores_to_rank ]]; then
         echo "skipping upstream CPU core binding for the CI runner"
         continue
       fi
@@ -185,30 +459,6 @@ run_hello_deepspeed() (
 
   source "$LAUNCH_PATH"
 )
-
-run_cifar_prmoe() {
-  require_visible_devices 2 '0,1'
-  local devices
-  devices="$(first_visible_devices 2)"
-  echo "reproducing upstream run_ds_prmoe.sh on devices $devices: EP=2, experts=2/4, residual MoE"
-  echo "disabling optional torch.compile for DeepSpeed MoE helpers; eager PR-MoE/EP execution is preserved"
-  TORCH_COMPILE_DISABLE=1 \
-  ASCEND_RT_VISIBLE_DEVICES="$devices" \
-  deepspeed \
-    --master_port "$(master_port_for 3)" \
-    --num_nodes 1 \
-    --num_gpus 2 \
-    "$EXAMPLES_ROOT/training/cifar/cifar10_deepspeed.py" \
-    --deepspeed \
-    --moe \
-    --ep-world-size 2 \
-    --num-experts 2 4 \
-    --top-k 1 \
-    --mlp-type residual \
-    --noisy-gate-policy RSample \
-    --moe-param-group \
-    "${EXTRA_ARGS[@]}"
-}
 
 run_hf_autotp() {
   require_visible_devices 8 '0,1,2,3,4,5,6,7'
@@ -519,7 +769,15 @@ def positive(value):
 
 
 def validate(kind: str, text: str, output: Path | None = None) -> object:
-    if kind in {"model_tensor_offload", "activation_offload"}:
+    if kind == "cpu_pin":
+        summaries = [json.loads(line.split("=", 1)[1]) for line in text.splitlines()
+                     if line.startswith("DRIVERRESULT=")]
+        if len(summaries) != 1:
+            raise ValueError("missing CPU pinning summary")
+        report = summaries[0]
+        if report["accelerator"] != "npu" or not report["native_is_pinned"]:
+            raise ValueError(f"native host pinning failed: {report}")
+    elif kind in {"model_tensor_offload", "activation_offload"}:
         summaries = [json.loads(line.split("=", 1)[1]) for line in text.splitlines()
                      if line.startswith("DRIVERRESULT=")]
         if len(summaries) != 1:
@@ -1093,49 +1351,97 @@ run_vllm_benchmark() {
 }
 
 case "$entry_key" in
-  training/autotuning/hf/*/test_tune.sh)
+  benchmarks/pin_memory/grad_offload/bench.py)
+    run_pin_memory_example model_tensor_offload
+    exit 0
+    ;;
+  benchmarks/pin_memory/cpu_pin/bench.py)
+    run_pin_memory_example cpu_pin
+    exit 0
+    ;;
+  training/HelloDeepSpeed/train_bert.py)
     require_visible_devices 1 '0'
-    : "${AUTOTUNE_WORK:?autotuning dependencies/data were not exported}"
-    : "${AUTOTUNE_MODEL_PATH:?local autotuning model is required}"
-    cd "$CI_OUTPUT_DIR"
+    ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)" "$PYTHON" "$LAUNCH_PATH" \
+      "${EXTRA_ARGS[@]}" 2>&1 | tee "$CI_OUTPUT_DIR/baseline.log"
     "$PYTHON" - "$CI_OUTPUT_DIR" <<'PY'
-import json
+import math
+import re
+import sys
+from pathlib import Path
+
+out = Path(sys.argv[1])
+log = re.sub(r'\x1b\[[0-9;]*m', '', (out / 'baseline.log').read_text())
+losses = re.findall(r'Loss: (\S+)', log)
+if not losses or not all(math.isfinite(float(x)) and float(x) > 0 for x in losses):
+    raise SystemExit(f"invalid MLM losses: {losses}")
+if not any((out / 'baseline').rglob('checkpoint.iter_10.pt')):
+    raise SystemExit("missing final MLM checkpoint")
+PY
+    exit 0
+    ;;
+  training/sdma_allgather/train_qwen3_zero3.py)
+    require_visible_devices 2 '0,1'
+    export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 2)"
+    unset DS_SDMA_ALLGATHER MORI_ENABLE_SDMA
+    "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node=2 \
+      "$LAUNCH_PATH" "${EXTRA_ARGS[@]}" 2>&1 | tee "$CI_OUTPUT_DIR/qwen3-zero3.log"
+    "$PYTHON" - "$CI_OUTPUT_DIR/qwen3-zero3.log" <<'PY'
+import math
+import re
+import sys
+from pathlib import Path
+
+body = Path(sys.argv[1]).read_text()
+if not re.search(r'world=2\s+device=npu', body) or 'SDMA handle is_enabled=False' not in body:
+    raise SystemExit("expected two NPU ranks with SDMA off")
+losses = re.findall(r'\(measured\) \| loss\s+(\S+)', body)
+if len(losses) != 3 or not all(math.isfinite(float(x)) and float(x) > 0 for x in losses):
+    raise SystemExit(f"expected three finite measured losses, got {losses}")
+if "Qwen3 ZeRO-3 benchmark complete" not in body:
+    raise SystemExit("missing ZeRO-3 benchmark summary")
+PY
+    exit 0
+    ;;
+  training/deepspeed_finetune_demo/run_autoep_affine_ir_checkpoint_experiment.sh)
+    require_visible_devices 8 '0,1,2,3,4,5,6,7'
+    export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 8)"
+    export DEEPSPEED_REPO="$TARGET_ROOT" DEEPSPEED_LAUNCHER=deepspeed
+    export MODEL_NAME="${AUTOEP_MODEL_PATH:?Moonlight model is required}" DATASET_NAME=tatsu-lab/alpaca
+    export OUTPUT_ROOT="$AUTOEP_WORK/results" NUM_GPUS=8 AUTOEP_SIZE=8
+    export HF_DATASETS_DISABLE_PROGRESS_BARS=1 HF_HUB_DISABLE_PROGRESS_BARS=1 TQDM_DISABLE=1
+    cd "$AUTOEP_WORK"
+    # Native and universal checkpoints coexist. Use runner scratch only if it has more local disk space.
+    if [[ -d "${RUNNER_TEMP:-}" && -w "$RUNNER_TEMP" ]] &&
+        df -k --output=fstype,avail "$AUTOEP_WORK" "$RUNNER_TEMP" | awk '
+          NR == 2 {work = $2}
+          NR == 3 {larger = ($1 ~ /^(ext[234]|xfs|btrfs)$/ && $2 > work)}
+          END {exit !larger}
+        ' && scratch="$(mktemp -d "$RUNNER_TEMP/ds-autoep-XXXXXXXX")"; then
+      OUTPUT_ROOT="$scratch"
+    fi
+    trap 'finish_autoep "$?"' EXIT
+    mkdir -p "$OUTPUT_ROOT"
+    df -h "$OUTPUT_ROOT" "$AUTOEP_WORK" || true
+    bash "$LAUNCH_PATH"
+    "$PYTHON" - "$OUTPUT_ROOT/loss_comparison.csv" <<'PY'
+import csv
+import math
 from pathlib import Path
 import sys
 
-output = Path(sys.argv[1])
-config = {'train_micro_batch_size_per_gpu': [1, 2], 'gradient_accumulation_steps': 1,
-          'zero_optimization': {'stage': 0},
-          'autotuning': {'enabled': True, 'fast': True, 'start_profile_step': 1, 'end_profile_step': 3,
-                         'results_dir': str(output / 'tuning-results'), 'exps_dir': str(output / 'tuning-experiments'),
-                         'arg_mappings': {'train_micro_batch_size_per_gpu': '--per_device_train_batch_size',
-                                          'gradient_accumulation_steps': '--gradient_accumulation_steps'}}}
-(output / 'autotuning.json').write_text(json.dumps(config))
-(output / 'hostfile').write_text('localhost slots=1\n')
+with Path(sys.argv[1]).open() as handle:
+    rows = list(csv.DictReader(handle))
+if [int(r['step']) for r in rows] != list(range(51, 101)):
+    raise SystemExit('incomplete AutoEP comparison after checkpoint 50')
+for arm in ('baseline', 'native_resume', 'universal_resume'):
+    if not all(math.isfinite(float(row[arm])) and float(row[arm]) > 0 for row in rows):
+        raise SystemExit(f'invalid AutoEP loss: {arm}')
+print('validated all three AutoEP runs at steps 51-100')
 PY
-    # evaluate.load('accuracy') finds the unchanged official metric locally.
-    cd "$AUTOTUNE_WORK"
-    deepspeed --autotuning run --hostfile "$CI_OUTPUT_DIR/hostfile" --num_nodes 1 --num_gpus 1 \
-      --master_port "$(master_port_for 132)" "$AUTOTUNE_WORK/train.py" \
-      --deepspeed "$CI_OUTPUT_DIR/autotuning.json" --model_name_or_path "$AUTOTUNE_MODEL_PATH" \
-      --train_file "$AUTOTUNE_WORK/train.json" --validation_file "$AUTOTUNE_WORK/train.json" \
-      --do_train --max_steps 5 \
-      --per_device_train_batch_size 1 --save_strategy no --report_to none \
-      --output_dir "$CI_OUTPUT_DIR/train" "${EXTRA_ARGS[@]}"
-    # The native tuner can log failed experiments and exit zero without a result.
-    test -s "$CI_OUTPUT_DIR/tuning-results/ds_config_optimal.json"
     exit 0
     ;;
-  compression/reasoning_aware_compression/bash_script/eval_math500.sh)
-    require_visible_devices 1 '0'
-    : "${VLLM_CI_MODEL_PATH:?local vLLM model is required}"
-    : "${MATH500_CI_WORK:?local MATH-500 task/data are required}"
-    export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    # Preserve the shell recipe's model/sampling/metric semantics, using the
-    # current native CLI and custom-task hook to select eight local problems.
-    lighteval vllm \
-      "model_name=$VLLM_CI_MODEL_PATH,max_model_length=256,gpu_memory_utilization=0.8,override_chat_template=true,generation_parameters={max_new_tokens:16,temperature:0.6,top_p:0.95}" \
-      'ci_math500|0' --custom-tasks "$MATH500_CI_WORK/task.py" "${EXTRA_ARGS[@]}"
+  training/autotuning/hf/*/test_tune.sh)
+    run_autotune
     exit 0
     ;;
   benchmarks/inference/mii/run_benchmark.py|benchmarks/inference/deepspeedometer/src/deepspeedometer/benchmark_runner.py)
@@ -1143,12 +1449,7 @@ PY
     exit 0
     ;;
   deepnvme/ds_io/ds_io_sweep.sh)
-    require_visible_devices 1 '0'
-    ulimit -Sl "$(ulimit -Hl)"
-    mkdir -p "$CI_OUTPUT_DIR/aio"
-    # Same ds_io accelerator recipe as the sweep, reduced to one write/read pair.
-    ds_io "${EXTRA_ARGS[@]}" --folder_to_device_mapping "$CI_OUTPUT_DIR/aio:0"
-    ds_io "${EXTRA_ARGS[@]}" --folder_to_device_mapping "$CI_OUTPUT_DIR/aio:0" --read
+    run_aio_sweep
     exit 0
     ;;
   training/deepspeed_finetune_demo/evaluate/gsm8k/gen_gsm8k.py|training/deepspeed_finetune_demo/evaluate/mmlu/gen_mmlu.py|compression/reasoning_aware_compression/collect_traces.py)
@@ -1171,16 +1472,12 @@ PY
     "$PYTHON" "$LAUNCH_PATH" "${EXTRA_ARGS[@]}"
     exit 0
     ;;
-  training/cifar/run_ds_moe.sh)
+  training/cifar/run_ds_moe.sh|training/cifar/run_ds_prmoe.sh)
     run_cifar_moe
     exit 0
     ;;
   training/HelloDeepSpeed/run_ds.sh)
     run_hello_deepspeed
-    exit 0
-    ;;
-  training/cifar/run_ds_prmoe.sh)
-    run_cifar_prmoe
     exit 0
     ;;
   training/tensor_parallel/hf_integration/train.py)
@@ -1233,8 +1530,8 @@ case "$LAUNCH_PATH" in
     # keeps its default -1, so it still needs the launcher to initialize a
     # one-rank process group. Its upstream training_scripts wrappers hardcode
     # large models/configs and do not pass arbitrary overlay args through;
-    # invoke the same launcher directly with our CI-sized manifest arguments.
-    case "${EXEC:-}" in
+    # invoke the same launcher directly with our CI-sized arguments.
+    case "$entry_key" in
       applications/DeepSpeed-Chat/training/*/main.py)
         deepspeed --master_port "$(master_port_for 1)" --num_gpus 1 \
           "$LAUNCH_PATH" "${EXTRA_ARGS[@]}"
