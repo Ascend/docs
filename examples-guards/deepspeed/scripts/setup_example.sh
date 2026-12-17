@@ -14,15 +14,38 @@ fi
 PROFILE="$1"
 export PIP_CONSTRAINT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/constraints-npu.txt"
 
-ASCEND_PIP_INDEX=https://repo.huaweicloud.com/ascend/repos/pypi
-FALLBACK_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+TUNA_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+HUAWEICLOUD_INDEX=https://repo.huaweicloud.com/repository/pypi/simple
 
-pip_ascend() {
-  python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
-}
-
-select_pip_index() {
-  export PIP_INDEX_URL="${PIP_INDEX_URL:-$FALLBACK_PIP_INDEX}"
+pip_install() {
+  local log status
+  log="$(mktemp /tmp/deepspeed-pip-XXXXXXXX)"
+  if python -m pip install "$@" 2>&1 | tee "$log"; then
+    rm -f "$log"
+    return 0
+  else
+    status=$?
+  fi
+  if grep -Eiq '(squid|ProxyError).*(Connection refused|timed out|Network is unreachable|NameResolutionError)' "$log"; then
+    # Only this retry may contact the public Huawei Cloud mirror directly.
+    local exclusions="${no_proxy:-${NO_PROXY:-}}"
+    local -x no_proxy="${exclusions:+$exclusions,}repo.huaweicloud.com"
+    local -x NO_PROXY="$no_proxy"
+    export PIP_INDEX_URL="$HUAWEICLOUD_INDEX"
+    echo "Proxy unavailable, retrying pip directly against $PIP_INDEX_URL"
+  elif grep -Eiq 'from versions: none|Could not fetch URL|Connection(Error| refused| reset)|ProxyError|timed out|TimeoutError|Max retries exceeded|HTTP error (429|5[0-9]{2})' "$log"; then
+    if [[ "${PIP_INDEX_URL%/}" == "$HUAWEICLOUD_INDEX" ]]; then
+      export PIP_INDEX_URL="$TUNA_INDEX"
+    else
+      export PIP_INDEX_URL="$HUAWEICLOUD_INDEX"
+    fi
+    echo "Retrying pip with $PIP_INDEX_URL via the runner's network settings"
+  else
+    rm -f "$log"
+    return "$status"
+  fi
+  rm -f "$log"
+  python -m pip install "$@"
 }
 
 ensure_torch_stack() {
@@ -35,14 +58,14 @@ raise SystemExit(0 if torch.__version__.startswith('2.9.0') and torch_npu.__vers
     return
   fi
   echo "installing torch==2.9.0 torch_npu==2.9.0.post2"
-  pip_ascend torch==2.9.0 torch_npu==2.9.0.post2
+  pip_install torch==2.9.0 torch_npu==2.9.0.post2
 }
 
 # Install DeepSpeed from the main-repo checkout (TARGET_ROOT).
 install_deepspeed_source() {
   local src="${DEEPSPEED_SOURCE_ROOT:-$TARGET_ROOT}"
   echo "installing DeepSpeed from source at $src"
-  python -m pip install -e "$src"
+  pip_install -e "$src"
   python -c "
 import deepspeed
 print('DeepSpeed version:', deepspeed.__version__)
@@ -52,43 +75,61 @@ print('DeepSpeed version:', deepspeed.__version__)
   }
   echo "installing MPI runtime for deepspeed.initialize distributed discovery"
   apt-get update && apt-get install -y libopenmpi-dev numactl
-  python -m pip install mpi4py
+  pip_install mpi4py
 }
 
 ms_download_models() {
   # modelscope>=1.38 splits hub code into modelscope-hub; pin the last pre-split
   # release because the runner mirror may only expose an older hub for the latest wheel.
-  python -m pip install -q "modelscope==1.37.0" safetensors
+  pip_install -q "modelscope==1.37.0" safetensors
   TQDM_MININTERVAL="${TQDM_MININTERVAL:-15}" \
     MODELSCOPE_DOWNLOAD_PARALLELS=1 MODELSCOPE_ENABLE_DEFAULT_HASH_VALIDATION=true \
     python - "$@" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
+import requests
+from tqdm import tqdm
 from transformers import AutoTokenizer
 from safetensors import safe_open
 
 
-def validate_snapshot(local):
+def validate_snapshot(local, kind):
     root = Path(local)
     if not (root / 'config.json').is_file():
         raise RuntimeError(f'model config missing: {root}')
     config = json.loads((root / 'config.json').read_text())
-    shards = sorted(root.glob('*.safetensors'))
+    if kind and config.get('model_type') != kind:
+        raise ValueError(f'expected {kind}, found {config.get("model_type")}')
+    if kind == 'llama' and config.get('rope_scaling') is not None:
+        raise ValueError('SmolLM2 demo requires default RoPE')
     index = root / 'model.safetensors.index.json'
     if index.is_file():
-        expected = set(json.loads(index.read_text())['weight_map'].values())
-        if not expected.issubset({shard.name for shard in shards}):
-            raise RuntimeError(f'model safetensors shards missing: {root}')
-    for shard in shards:
-        with safe_open(str(shard), framework='np') as weights:
+        shards = set(json.loads(index.read_text())['weight_map'].values())
+        if not shards:
+            raise ValueError('empty safetensors index')
+    elif (root / 'model.safetensors').is_file():
+        shards = {'model.safetensors'}
+    elif (root / 'pytorch_model.bin').is_file() and (root / 'pytorch_model.bin').stat().st_size:
+        shards = set()
+    else:
+        raise RuntimeError(f'no PyTorch model weights: {root}')
+    for shard in sorted(shards):
+        if Path(shard).name != shard:
+            raise ValueError(f'invalid shard name: {shard}')
+        with safe_open(str(root / shard), framework='np') as weights:
             if not list(weights.keys()):
                 raise RuntimeError(f'empty model safetensors: {shard}')
-    if not shards and not (root / 'pytorch_model.bin').is_file():
-        raise RuntimeError(f'no PyTorch model weights: {root}')
+    vocab_files = ('tokenizer.json', 'vocab.json', 'vocab.txt', 'spm.model', 'spiece.model', 'tokenizer.model')
+    if not any((root / name).is_file() and (root / name).stat().st_size for name in vocab_files):
+        raise ValueError('missing tokenizer vocabulary')
     AutoTokenizer.from_pretrained(root, local_files_only=True)
     if config.get('model_type') == 'wav2vec2' and not (root / 'preprocessor_config.json').is_file():
         raise ValueError('missing audio processor')
@@ -123,16 +164,33 @@ def validate_components(local):
 
 ALIASES = {
     'AI-ModelScope/bert-base-cased': 'google-bert/bert-base-cased',
+    'AI-ModelScope/bert-base-uncased': 'google-bert/bert-base-uncased',
     'AI-ModelScope/bert-large-cased': 'google-bert/bert-large-cased',
     'AI-ModelScope/bert-large-uncased': 'google-bert/bert-large-uncased',
     'AI-ModelScope/distilbert-base-uncased': 'distilbert/distilbert-base-uncased',
     'AI-ModelScope/roberta-large': 'FacebookAI/roberta-large',
+    'AI-ModelScope/roberta-base': 'FacebookAI/roberta-base',
     'AI-ModelScope/t5-base': 'google-t5/t5-base',
     'AI-ModelScope/wav2vec2-base-960h': 'facebook/wav2vec2-base-960h',
     'AI-ModelScope/stable-diffusion-v1-5': 'stable-diffusion-v1-5/stable-diffusion-v1-5',
     'AI-ModelScope/gpt2': 'openai-community/gpt2',
     'AI-ModelScope/gpt2-medium': 'openai-community/gpt2-medium',
     'AI-ModelScope/gpt2-large': 'openai-community/gpt2-large',
+    'openai-community/gpt2-xl': 'AI-ModelScope/gpt2-xl',
+}
+
+# Only use these alternatives from A2's existing cache. Downloads always use the requested model.
+A2_ALTERNATIVES = {
+    'facebook/opt-125m': ('opt', ['facebook/opt-350m']),
+    'AI-ModelScope/bert-large-cased': ('bert', ['AI-ModelScope/bert-base-cased']),
+    'AI-ModelScope/bert-large-uncased': ('bert', ['AI-ModelScope/bert-base-uncased']),
+    'AI-ModelScope/roberta-large': ('roberta', ['AI-ModelScope/roberta-base']),
+    'AI-ModelScope/gpt2-medium': ('gpt2', ['AI-ModelScope/gpt2']),
+    'AI-ModelScope/gpt2-large': ('gpt2', ['AI-ModelScope/gpt2-medium', 'AI-ModelScope/gpt2']),
+    'openai-community/gpt2-xl': ('gpt2', [
+        'AI-ModelScope/gpt2-large', 'AI-ModelScope/gpt2-medium', 'AI-ModelScope/gpt2',
+    ]),
+    'HuggingFaceTB/SmolLM2-135M': ('llama', ['HuggingFaceTB/SmolLM2-135M-Instruct']),
 }
 
 
@@ -140,18 +198,23 @@ def cached_models(model_id):
     cache = Path('/root/.cache')
     ms = cache / 'modelscope/hub/models'
     hf = cache / 'huggingface/hub'
-    for repo in dict.fromkeys((model_id, ALIASES.get(model_id, model_id))):
+    repos = list(dict.fromkeys((model_id, ALIASES.get(model_id, model_id))))
+    for repo in repos:
         org, name = repo.split('/')
         for folder in dict.fromkeys((name, name.replace('.', '___'))):
             yield ms, ms / org / folder
+    # Older HF snapshots for these models predate the organization prefix.
+    short_name = model_id.split('/')[-1]
+    if short_name.startswith(('bert-', 'roberta-', 'gpt2', 'distilbert-', 't5-')):
+        repos.append(short_name)
+    for repo in repos:
         snapshots = hf / ('models--' + repo.replace('/', '--')) / 'snapshots'
         if snapshots.resolve().is_relative_to(hf):
             for candidate in sorted(snapshots.glob('*')):
                 yield hf, candidate
 
 
-def resolve_model(model_id, sd15):
-    validate = validate_components if sd15 else validate_snapshot
+def find_cached_model(model_id, validate):
     for root, candidate in cached_models(model_id):
         if not candidate.is_dir() or not candidate.resolve().is_relative_to(root):
             continue
@@ -166,31 +229,142 @@ def resolve_model(model_id, sd15):
         print(f'Using cluster cache: {candidate}', flush=True)
         return candidate
 
-    from modelscope import snapshot_download
 
-    cache = tempfile.mkdtemp(prefix='deepspeed-modelscope-', dir='/tmp')
+HF_HOSTS = ('huggingface.co', 'hf-mirror.com')
+
+
+def report(message):
+    print(message, flush=True)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+            print(f'- {message}', file=summary)
+
+
+def probe_weight(url):
+    size = 512 * 1024
+    try:
+        result = subprocess.run([
+            'curl', '-fsSL', '--max-time', '10', '--range', f'0-{size - 1}',
+            '--max-filesize', str(size), '--output', os.devnull,
+            '--write-out', '%{http_code} %{size_download} %{time_total} %{url_effective}', url,
+        ], capture_output=True, text=True, timeout=12)
+        status, received, elapsed, final_url = result.stdout.split(maxsplit=3)
+        if not result.returncode and status == '206' and int(received) == size and float(elapsed) > 0:
+            speed = size / 1024 / float(elapsed)
+            return speed, f'{speed:.0f} KiB/s via {urlsplit(final_url).hostname}'
+        return 0, f'HTTP {status}, curl {result.returncode}, {received} bytes'
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return 0, type(exc).__name__
+
+
+def download_order(model_id, hf_repo, weight):
+    urls = {
+        'ModelScope': f'https://www.modelscope.cn/api/v1/models/{model_id}/repo?Revision=master&FilePath={weight}',
+        **{host: f'https://{host}/{hf_repo}/resolve/main/{weight}' for host in HF_HOSTS},
+    }
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+        results = dict(zip(urls, pool.map(probe_weight, urls.values())))
+    order = sorted(results, key=lambda source: results[source][0], reverse=True)
+    report(f'{model_id} probe (512 KiB): ' + ', '.join(f'{name} {results[name][1]}' for name in order))
+    return order
+
+
+def download_hf(host, repo, cache, weight, sd15):
+    from huggingface_hub import HfApi
+    from huggingface_hub.utils import filter_repo_objects
+
+    endpoint = f'https://{host}'
+    info = HfApi(endpoint=endpoint, token=False).model_info(repo, files_metadata=True, timeout=15)
+    assets = [weight, '*.json', '*.model', '*.txt', 'chat_template.jinja']
+    files = filter_repo_objects(info.siblings, key=lambda f: f.rfilename,
+                                allow_patterns=patterns if sd15 else assets,
+                                ignore_patterns=None if sd15 else ['*/*'])
+    root = cache / host / repo
+    # Some mirrors redirect HEAD requests without the Hub headers required by snapshot_download.
+    for asset in files:
+        path = root / asset.rfilename
+        if not path.resolve().is_relative_to(root):
+            raise ValueError('invalid model file path')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        url = f'{endpoint}/{repo}/resolve/{info.sha}/{asset.rfilename}'
+        digest = hashlib.sha256()
+        with requests.get(url, stream=True, timeout=(10, 30)) as response:
+            response.raise_for_status()
+            if asset.rfilename == weight:
+                report(f'{repo} weight served by {urlsplit(response.url).hostname} via {host}')
+            with path.open('wb') as handle, tqdm(total=asset.size, desc=asset.rfilename,
+                                                unit='B', unit_scale=True, mininterval=15) as bar:
+                for chunk in response.iter_content(1024 * 1024):
+                    handle.write(chunk)
+                    digest.update(chunk)
+                    bar.update(len(chunk))
+        if asset.size is not None and path.stat().st_size != asset.size:
+            raise ValueError(f'incomplete download: {asset.rfilename}')
+        if asset.lfs and digest.hexdigest() != asset.lfs.sha256:
+            raise ValueError(f'checksum mismatch: {asset.rfilename}')
+    return root
+
+
+def resolve_model(model_id, sd15):
+    a2 = os.environ.get('RUNNER_NAME', '').startswith('linux-aarch64-a2-')
+    kind, alternatives = A2_ALTERNATIVES.get(model_id, (None, []))
+    if not a2:
+        alternatives = []
+
+    def validate(path):
+        if sd15:
+            validate_components(path)
+        else:
+            validate_snapshot(path, kind)
+
+    for repo in [model_id, *alternatives]:
+        local = find_cached_model(repo, validate)
+        if local:
+            return local, repo, 'cluster cache'
+
+    cache = Path(tempfile.mkdtemp(prefix='deepspeed-model-', dir='/tmp'))
     print(f'Cache miss for {model_id}, downloading to {cache}', flush=True)
-    ignored = ['*.h5', '*.msgpack', '*.onnx', '*.ot', '*.ckpt', '*.tflite', 'original/*', 'onnx/*']
-    if model_id in ('AI-ModelScope/bert-base-cased', 'AI-ModelScope/bert-large-uncased',
+    ignored = ['*.h5', '*.msgpack', '*.onnx', '*.ot', '*.ckpt', '*.tflite', '*.tar.gz', 'original/*', 'onnx/*']
+    if model_id in ('AI-ModelScope/bert-base-cased', 'AI-ModelScope/bert-large-cased',
+                    'AI-ModelScope/bert-large-uncased', 'AI-ModelScope/roberta-large',
                     'AI-ModelScope/gpt2-medium', 'AI-ModelScope/gpt2-large', 'openai-community/gpt2-xl'):
         ignored.append('*.bin')
-    filters = {'allow_patterns': patterns} if sd15 else {'ignore_patterns': ignored}
-    for attempt in range(3):
+    hf_repo = ALIASES.get(model_id, model_id) if model_id.startswith('AI-ModelScope/') else model_id
+    weight = 'model.safetensors'
+    if model_id in ('facebook/opt-125m', 'microsoft/deberta-v3-small', 'google/electra-base-generator'):
+        weight = 'pytorch_model.bin'
+    if sd15:
+        weight = 'unet/diffusion_pytorch_model.safetensors'
+    order = download_order(model_id, hf_repo, weight) if a2 else ['ModelScope'] * 3
+    for attempt, source in enumerate(order, 1):
+        print(f'Downloading {model_id} from {source} (attempt {attempt}/{len(order)})', flush=True)
+        started = time.monotonic()
         try:
-            local = snapshot_download(model_id, cache_dir=cache, max_workers=2,
-                                      enable_file_lock=True, **filters)
+            if source in HF_HOSTS:
+                local = download_hf(source, hf_repo, cache, weight, sd15)
+            else:
+                from modelscope import snapshot_download
+
+                filters = {'allow_patterns': patterns} if sd15 else {'ignore_patterns': ignored}
+                local = snapshot_download(model_id, cache_dir=str(cache / 'modelscope'), max_workers=2,
+                                          enable_file_lock=True, **filters)
+            elapsed = max(time.monotonic() - started, 0.001)
             validate(local)
-            return local
+            kib = sum(p.stat().st_size for p in Path(local).rglob('*') if p.is_file()) / 1024
+            return local, model_id, f'{source} download: {kib / 1024:.1f} MiB in {elapsed:.1f}s, {kib / elapsed:.0f} KiB/s'
         except Exception as exc:
-            print(f'ModelScope {model_id} attempt {attempt + 1}/3 failed: {exc}', flush=True)
-            if attempt == 2:
+            status = getattr(getattr(exc, 'response', None), 'status_code', None)
+            reason = f'HTTP {status}' if status else type(exc).__name__
+            report(f'{model_id} {source} failed after {time.monotonic() - started:.1f}s ({reason})')
+            if attempt == len(order):
                 raise
-            time.sleep(2 * (attempt + 1))
+            time.sleep(2 * attempt)
 
 
 for pair in sys.argv[1:]:
     env_name, model_id = pair.split('=', 1)
-    local = resolve_model(model_id, env_name == 'SD15_PATH')
+    local, selected, source = resolve_model(model_id, env_name == 'SD15_PATH')
+    report(f'Model requested: {model_id}, selected: {selected} ({source})')
     with open(os.environ["GITHUB_ENV"], "a") as fh:
         fh.write(f"{env_name}={local}\n")
 PY
@@ -330,10 +504,9 @@ setup_deepspeed() {
     apt-get install -y build-essential
   fi
   echo "installing dependencies from the HelloDeepSpeed and CIFAR requirements baselines"
-  PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple" \
-    python -m pip install "tokenizers>=0.22.0,<0.23" "transformers<5" datasets \
-      fire loguru "sh==1.14.2" tqdm pytz tensorboard \
-      "torchvision==0.24.0" "pillow>=7.1.0" matplotlib
+  pip_install "tokenizers>=0.22.0,<0.23" "transformers<5" datasets \
+    fire loguru "sh==1.14.2" tqdm pytz tensorboard \
+    "torchvision==0.24.0" "pillow>=7.1.0" matplotlib
   if [[ "${EXAMPLE_PATH:-}" == training/HelloDeepSpeed/* ]]; then
     prepare_hello_data
   fi
@@ -448,7 +621,7 @@ from transformers import AutoTokenizer
 snapshot = Path(os.environ['OPT_125M_PATH']).resolve()
 views = Path(os.environ['GITHUB_WORKSPACE']) / '.ci' / 'deepspeed-chat-models'
 views.mkdir(parents=True, exist_ok=True)
-view = Path(tempfile.mkdtemp(prefix='opt-125m-', dir=views))
+view = Path(tempfile.mkdtemp(prefix='opt-', dir=views))
 for asset in snapshot.iterdir():
     if asset.name != 'config.json':
         (view / asset.name).symlink_to(asset, target_is_directory=asset.is_dir())
@@ -474,7 +647,7 @@ setup_ds_chat() {
   # torch stack or the source DeepSpeed under test. The upstream editable
   # package is intentionally not used: its find_packages() call produces an
   # empty package for the PEP 420 dschat namespace.
-  python -m pip install "transformers>=4.31.0,<5,!=4.33.2" \
+  pip_install "transformers>=4.31.0,<5,!=4.33.2" \
     "datasets>=2.8.0" "accelerate>=0.15.0" "sentencepiece>=0.1.97" \
     "protobuf==3.20.3" tensorboard
   install_chat_source_path
@@ -532,7 +705,7 @@ setup_ds_chat_reward_eval() {
 
 setup_ds_infer() {
   install_deepspeed_source
-  python -m pip install "transformers<5" accelerate
+  pip_install "transformers<5" accelerate
   ms_download_models "OPT_125M_PATH=facebook/opt-125m"
 }
 
@@ -540,7 +713,7 @@ setup_ds_autotp_equivalence() {
   install_deepspeed_source
   # Qwen3 support is present in current 4.x transformers; keep the upper bound
   # below the next major release to avoid unreviewed API changes.
-  python -m pip install "transformers>=4.51.0,<5" safetensors
+  pip_install "transformers>=4.51.0,<5" safetensors
   ms_download_models "QWEN3_06B_PATH=Qwen/Qwen3-0.6B"
 }
 
@@ -563,7 +736,7 @@ constraints += Path(os.environ['PIP_CONSTRAINT']).read_text(encoding='utf-8')
 Path(sys.argv[1]).write_text(constraints)
 print("preserving installed runtime dependencies:\n" + constraints)
 PY
-  python -m pip install --constraint "$constraint_file" "$@"
+  pip_install --constraint "$constraint_file" "$@"
 }
 
 # New examples accept explicit fixture paths, so stage their data outside the
@@ -1737,7 +1910,8 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-select_pip_index
+export PIP_INDEX_URL="${PIP_INDEX_URL:-$TUNA_INDEX}"
+export PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-https://repo.huaweicloud.com/ascend/repos/pypi}"
 export HF_ENDPOINT=https://hf-mirror.com
 export HF_HOME="$(mktemp -d /tmp/deepspeed-hf-XXXXXXXX)"
 export HF_HUB_CACHE="$HF_HOME/hub"
@@ -1755,9 +1929,9 @@ case "$PROFILE" in
     exit 0
     ;;
 esac
-python -m pip install -U pip setuptools wheel
+pip_install -U pip setuptools wheel
 ensure_torch_stack
-python -m pip install numpy scipy pyarrow pandas
+pip_install numpy scipy pyarrow pandas
 verify_data_stack
 
 "setup_${PROFILE}"
