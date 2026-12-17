@@ -308,7 +308,7 @@ def download_hf(host, repo, cache, weight, sd15):
 def resolve_model(model_id, sd15):
     a2 = os.environ.get('RUNNER_NAME', '').startswith('linux-aarch64-a2-')
     kind, alternatives = A2_ALTERNATIVES.get(model_id, (None, []))
-    if not a2:
+    if not a2 or os.environ.get('DS_EXACT_MODEL') == '1':
         alternatives = []
 
     def validate(path):
@@ -498,6 +498,10 @@ PY
 }
 
 setup_deepspeed() {
+  local sh_version=1.14.2
+  if [[ "${EXAMPLE_PATH:-}" == training/HelloDeepSpeed/train_bert.py ]]; then
+    sh_version=2.2.2
+  fi
   install_deepspeed_source
   if [[ "${EXAMPLE_PATH:-}" == training/HelloDeepSpeed/run_ds.sh &&
         "${RUNNER_NAME:-}" == linux-aarch64-a2-* ]]; then
@@ -505,7 +509,7 @@ setup_deepspeed() {
   fi
   echo "installing dependencies from the HelloDeepSpeed and CIFAR requirements baselines"
   pip_install "tokenizers>=0.22.0,<0.23" "transformers<5" datasets \
-    fire loguru "sh==1.14.2" tqdm pytz tensorboard \
+    fire loguru "sh==$sh_version" tqdm pytz tensorboard \
     "torchvision==0.24.0" "pillow>=7.1.0" matplotlib
   if [[ "${EXAMPLE_PATH:-}" == training/HelloDeepSpeed/* ]]; then
     prepare_hello_data
@@ -991,7 +995,8 @@ setup_ds_rac_prune() {
   # loader. No datasets, vLLM, evaluation backend or runtime patch is needed.
   install_example_dependencies "transformers>=4.45.0,<5" "accelerate>=0.30" \
     sentencepiece safetensors
-  ms_download_models "OPT_125M_PATH=facebook/opt-125m"
+  # RAC leaves OPT-350M's extra project_in layer on CPU during NPU calibration.
+  DS_EXACT_MODEL=1 ms_download_models "OPT_125M_PATH=facebook/opt-125m"
   plant_ci_fixture ci_rac_8.jsonl RAC_CI_PATH
   python - <<'PY'
 import os
@@ -1803,7 +1808,7 @@ setup_ds_autotune_gpt2() { setup_ds_autotune AI-ModelScope/gpt2 language-modelin
 
 setup_ds_autoep_checkpoint() {
   install_deepspeed_source
-  install_example_dependencies 'transformers==4.46.3' 'accelerate>=1.0,<2' \
+  install_example_dependencies 'transformers==5.3.0' 'accelerate>=1.0,<2' \
     'datasets==3.6.0' safetensors tiktoken blobfile wandb ninja
   apt-get install -y build-essential
   python - "$FIXTURE_DIR/ci_alpaca_16.json" <<'PY'
@@ -1816,7 +1821,9 @@ import tempfile
 
 import requests
 import torch
+from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers.utils import import_utils
 
 revision = '476b36a473d4467f94469414bef6cee75c9c8172'
 repo = 'moonshotai/Moonlight-16B-A3B'
@@ -1843,15 +1850,22 @@ for name, digest in assets.items():
         raise SystemExit(f'Moonlight file checksum mismatch: {name}')
     (model_dir / name).write_bytes(content)
 
+# Match finetune_llama.py when loading Moonlight's legacy modeling code.
+if not hasattr(import_utils, 'is_torch_fx_available'):
+    import_utils.is_torch_fx_available = lambda: hasattr(torch, 'fx')
 torch.manual_seed(42)
 config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+if isinstance(config.rope_scaling, dict) and config.rope_scaling.get('rope_type') == 'default':
+    config.rope_scaling = None
 config.update(dict(num_hidden_layers=2, hidden_size=256, intermediate_size=512,
                    moe_intermediate_size=128, n_routed_experts=8, num_experts_per_tok=2,
                    num_attention_heads=4, num_key_value_heads=4, kv_lora_rank=64,
                    qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=64,
                    max_position_embeddings=128))
 model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
-model.to(torch.bfloat16).save_pretrained(model_dir)
+# Moonlight's list-valued _tied_weights_keys is incompatible with the Transformers 5 model saver.
+config.save_pretrained(model_dir)
+save_file(model.to(torch.bfloat16).state_dict(), model_dir / 'model.safetensors', metadata={'format': 'pt'})
 AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
 rows = json.loads(Path(sys.argv[1]).read_text())
 dataset = work / 'alpaca'
@@ -1866,7 +1880,8 @@ PY
 
 setup_ds_hybrid_rollout() {
   install_deepspeed_source
-  install_example_dependencies 'transformers==4.57.6' 'accelerate>=1.10.1,<2' safetensors
+  # DeepSpeed's HybridEngine OPT policy requires the legacy tuple-cache interface.
+  install_example_dependencies 'transformers==4.46.3' 'accelerate>=1.10.1,<2' safetensors
   ms_download_models 'OPT_125M_PATH=facebook/opt-125m'
 }
 
@@ -1910,7 +1925,7 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-export PIP_INDEX_URL="${PIP_INDEX_URL:-$TUNA_INDEX}"
+export PIP_INDEX_URL="${PIP_INDEX_URL:-$HUAWEICLOUD_INDEX}"
 export PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-https://repo.huaweicloud.com/ascend/repos/pypi}"
 export HF_ENDPOINT=https://hf-mirror.com
 export HF_HOME="$(mktemp -d /tmp/deepspeed-hf-XXXXXXXX)"
