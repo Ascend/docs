@@ -1,6 +1,6 @@
 # ROLL
 
-在昇腾 NPU 上安装 ROLL，并用 FrozenLake agentic 强化学习跑通一次完整的训练闭环。
+在昇腾 NPU 上安装 ROLL，并分别运行 FrozenLake（冰湖）和 Sokoban（推箱子）两个强化学习示例。
 
 ## 前置条件
 
@@ -15,7 +15,7 @@ Atlas 900 A2 或 A3 训练系列产品，并按需完成物理机或容器内的
 - 可用的 Python 环境
 - 可用的 CANN（参考[快速安装昇腾环境](https://ascend.github.io/docs/sources/ascend/quick_install.html)）
 
-本文档示例面向 Atlas 900 A2 训练系列产品，使用 Python 3.11 和 CANN 9.1.0。
+本文档示例在 Atlas 900 A2 训练系列产品，Python 3.11 和 CANN 9.1.0环境下验证通过。
 
 本文档配套镜像：
 
@@ -36,11 +36,24 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 安装 vLLM 和昇腾 Triton，并从源码构建 vLLM-Ascend。
 
 ```shell #test-setup id="install-vllm"
-pip install --index-url https://repo.huaweicloud.com/repository/pypi/simple vllm==0.23.0
-git clone --depth 1 --branch v0.23.0 --recurse-submodules https://github.com/vllm-project/vllm-ascend.git
+pip install --index-url https://repo.huaweicloud.com/repository/pypi/simple vllm==0.30.0
+git clone --depth 1 --branch v0.30.0rc2 --recurse-submodules https://github.com/vllm-project/vllm-ascend.git
 pip install --index-url https://repo.huaweicloud.com/repository/pypi/simple \
   --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
   -e ./vllm-ascend triton-ascend==3.2.2
+```
+
+vLLM-Ascend 的推理进程初始化时会加载线性注意力算子库。本文档面向 A2，配套安装 A2 版本的 `flash-linear-attention-npu-a2`。
+
+```shell #test-setup id="install-fla"
+pip install --index-url https://repo.huaweicloud.com/repository/pypi/simple \
+  --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+  flash-linear-attention-npu-a2==26.9.1
+```
+
+```{admonition} Note
+:class: note
+昇腾镜像源按硬件提供不同的包。A3 需要使用 `flash-linear-attention-npu-a3`，其他硬件请参考 [vLLM-Ascend 安装指南](https://docs.vllm.ai/projects/ascend/en/v0.30.0/getting_started/installation.html) 选择对应的包。
 ```
 
 核对 vLLM 和 Triton 的版本，运行下面python代码：
@@ -55,8 +68,8 @@ for package in ("vllm", "vllm-ascend", "triton-ascend"):
 输出结果如下：
 
 ```shell #test-result id="verify-vllm-triton"
-vllm==0.23.0
-vllm-ascend==0.23.0
+vllm==0.30.0
+vllm-ascend==0.30.0rc2
 triton-ascend==3.2.2
 ```
 
@@ -89,26 +102,15 @@ torchaudio==2.10.0
 
 ### 安装 ROLL
 
-**使用源码安装 ROLL** ：
+克隆 ROLL 默认分支并从源码安装。
 
-<!--
-```shell #test-setup store="upstream_ref"
-echo "${UPSTREAM_REF}"
-```
--->
-
-```shell #test-setup id="install-roll" load="upstream_ref>>ref"
-git clone --branch <ref> https://github.com/alibaba/ROLL.git
+```shell #test-setup id="install-roll"
+git clone https://github.com/alibaba/ROLL.git
 cd ROLL
 pip install -r requirements_common.txt "torch==2.10.0+cpu" "tensordict==0.14.3" "pyarrow<26.0.0"
 pip install "numpy>=2.0,<2.3"
 pip install -e .
 cd ..
-```
-
-```{admonition} Note
-:class: note
-`<ref>` 为最新正式 release 的 tag
 ```
 
 查看已安装的 ROLL 版本，运行下面python代码：
@@ -130,43 +132,13 @@ roll==xxx
 输出中的 `xxx` 为已安装的 ROLL 版本。
 ```
 
-## 运行示例：FrozenLake agentic 强化学习
+## 运行示例
 
-FrozenLake 是 ROLL 官方快速入门的示例：Qwen2.5-0.5B-Instruct 作为策略模型，在 4×4 冰面网格中逐轮输出移动方向，绕开冰洞到达终点，环境按结果返回奖励。
-
-本示例使用单机 8 张 NPU 卡。
-
-**设置环境变量。**
-
-```shell #test-setup id="set-example-env"
-export HCCL_CONNECT_TIMEOUT=3600
-export HCCL_DETERMINISTIC=false
-export HCCL_OP_EXPANSION_MODE="AIV"
-export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-
-export NPU_MEMORY_FRACTION=0.96
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export MULTI_STREAM_MEMORY_REUSE=1
-export TASK_QUEUE_ENABLE=2
-export COMBINED_ENABLE=1
-
-export CPU_AFFINITY_CONF=2
-export OMP_NUM_THREADS=1
-
-export VLLM_USE_V1=1
-export VLLM_ASCEND_ENABLE_NZ=0
-export VLLM_ASCEND_ENABLE_FLASHCOMM=1
-export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
-export ACL_OP_COMPILER_CACHE_MODE=enable
-export ACL_OP_COMPILER_CACHE_DIR=/tmp/npu_cache
-export ASCEND_MAX_OP_CACHE_SIZE=5000
-```
-
-**安装示例依赖。**
+**安装示例依赖。** Transformers 与 vLLM-Ascend 0.30.0rc2 配套，TensorBoard 用于记录和读取训练指标。vLLM 的预编译包会带入依赖 CUDA 的 TorchCodec，这两个文本示例不需要音视频解码，安装完成后将其卸载，避免导入 vLLM 时找不到 `libnvrtc.so.13`。
 
 ```shell #test-setup id="install-example-deps"
-pip install transformers==4.57.6 tensorboard==2.20.0
+pip install transformers==5.14.1 tensorboard==2.20.0
+pip uninstall -y torchcodec
 ```
 
 核对示例依赖的版本，运行下面python代码：
@@ -181,203 +153,97 @@ for package in ("transformers", "tensorboard"):
 输出结果如下：
 
 ```shell #test-result id="verify-example-deps"
-transformers==4.57.6
+transformers==5.14.1
 tensorboard==2.20.0
 ```
 
-**创建 NPU 配置文件。** 在 `ROLL` 目录下创建 `examples/agentic_frozen_lake_npu/quick_start_npu.yaml`：
+两个示例默认使用 Megatron。在昇腾 NPU 上运行前，请在 `ROLL` 的上一级目录运行以下 Python 代码，将训练策略切换为 FSDP2，并关闭推理侧的 FRACTAL_NZ 权重格式以支持权重同步。当前 ROLL 的 NPU 后端不支持远程批次，因此还需禁用 TransferQueue。
 
-```shell #test-setup id="write-config"
-mkdir -p ROLL/examples/agentic_frozen_lake_npu
-cat > ROLL/examples/agentic_frozen_lake_npu/quick_start_npu.yaml <<'EOF'
-defaults:
-  - ../config/traj_envs@_here_
-
-hydra:
-  run:
-    dir: .
-  output_subdir: null
-
-exp_name: "agentic_frozen_lake_npu"
-seed: 42
-logging_dir: ./output/logs
-output_dir: ./output
-render_save_dir: ./output/render
-system_envs:
-  USE_MODELSCOPE: '1'
-  HCCL_CONNECT_TIMEOUT: "3600"
-  HCCL_DETERMINISTIC: "false"
-  HCCL_OP_EXPANSION_MODE: "AIV"
-  HCCL_NPU_SOCKET_PORT_RANGE: "auto"
-  VLLM_ASCEND_ENABLE_NZ: "0"
-  NPU_MEMORY_FRACTION: "0.96"
-  CPU_AFFINITY_CONF: "2"
-  OMP_NUM_THREADS: "1"
-  VLLM_USE_V1: "1"
-
-checkpoint_config:
-  type: file_system
-  output_dir: /data/models/${exp_name}
-
-num_gpus_per_node: 8
-
-# ROLL v0.4.0 的 NPU 路径不支持远程批次，单机示例关闭此后端。
-transfer_backend:
-  backend_name: null
-
-max_steps: 1  # 快速入门只运行一步训练
-save_steps: 10000
-logging_steps: 1
-eval_steps: 10
-resume_from_checkpoint: false
-
-rollout_batch_size: 1024
-val_batch_size: 1024
-sequence_length: 8192
-
-advantage_clip: 0.2
-ppo_epochs: 1
-adv_estimator: "grpo"
-init_kl_coef: 0.0
-whiten_advantages: true
-entropy_loss_coef: 0
-max_grad_norm: 1.0
-
-pretrain: Qwen/Qwen2.5-0.5B-Instruct
-reward_pretrain: Qwen/Qwen2.5-0.5B-Instruct
-
-actor_train:
-  model_args:
-    attn_implementation: fa2          # Use fa2 via transformers, NOT flash_attn
-    disable_gradient_checkpointing: false
-    dtype: bf16
-    model_type: ~
-  training_args:
-    learning_rate: 1.0e-6
-    weight_decay: 0
-    per_device_train_batch_size: 2
-    gradient_accumulation_steps: 64
-    warmup_steps: 10
-    lr_scheduler_type: cosine
-  data_args:
-    template: qwen2_5
-  strategy_args:
-    strategy_name: fsdp2_train
-    strategy_config:
-      fsdp_size: 4
-      param_dtype: bf16
-      reduce_dtype: bf16
-      reshard_after_forward: true
-      offload_policy: false    # NPU: Must use FSDP2, NOT megatron_train
-  device_mapping: list(range(0,4))    # NPU: Training on NPUs 0-3
-  infer_batch_size: 2
-
-actor_infer:
-  model_args:
-    disable_gradient_checkpointing: true
-    dtype: bf16
-  generating_args:
-    max_new_tokens: 128
-    top_p: 0.99
-    top_k: 100
-    num_beams: 1
-    temperature: 0.99
-    num_return_sequences: 1
-  data_args:
-    template: qwen2_5
-  strategy_args:
-    strategy_name: vllm
-    strategy_config:
-      gpu_memory_utilization: 0.8
-      block_size: 16
-      load_format: auto
-  device_mapping: list(range(4,8))    # NPU: Inference on NPUs 4-7 (separate from training)
-  infer_batch_size: 2
-
-reference:
-  model_args:
-    attn_implementation: fa2
-    disable_gradient_checkpointing: true
-    dtype: bf16
-    model_type: ~
-  data_args:
-    template: qwen2_5
-  strategy_args:
-    strategy_name: fsdp2_infer
-    strategy_config:
-      fsdp_size: 4
-      param_dtype: bf16
-      reduce_dtype: bf16
-      reshard_after_forward: true
-      offload_policy: false
-  device_mapping: list(range(4,8))    # NPU: Share inference NPUs with actor_infer
-  infer_batch_size: 2
-
-reward_normalization:
-  grouping: traj_group_id
-  method: mean_std
-
-train_env_manager:
-  max_env_num_per_worker: 16
-  num_env_groups: 128
-  group_size: 8
-  tags: [FrozenLake]
-  num_groups_partition: [128]
-
-val_env_manager:
-  max_env_num_per_worker: 32
-  num_env_groups: 1024
-  group_size: 1
-  tags: [SimpleSokoban, LargerSokoban, SokobanDifferentGridVocab, FrozenLake]
-  num_groups_partition: [256, 256, 256, 256]
-
-max_tokens_per_step: 64
-
-custom_envs:
-  SimpleSokoban:
-    ${custom_env.SimpleSokoban}
-  LargerSokoban:
-    ${custom_env.LargerSokoban}
-  SokobanDifferentGridVocab:
-    ${custom_env.SokobanDifferentGridVocab}
-  FrozenLake:
-    ${custom_env.FrozenLake}
-  FrozenLakeThink:
-    ${custom_env.FrozenLakeThink}
-
-EOF
-```
-
-**启动训练。**
-
-```shell #test-setup id="run-agentic"
-cd ROLL
-python examples/start_agentic_pipeline.py --config_path agentic_frozen_lake_npu --config_name quick_start_npu
-```
-
-**查看训练产物。** 训练完成后，回到 `ROLL` 的上一级目录，再从 `ROLL/output/agentic_frozen_lake_npu` 读取 TensorBoard 指标，运行下面python代码：
-
-```python #test id="verify-output"
+```python #test-setup id="configure-fsdp2"
 from pathlib import Path
 
+import yaml
+
+for path in (
+    Path("ROLL/examples/agentic_demo/agent_val_frozen_lake_single_node_demo.yaml"),
+    Path("ROLL/examples/qwen2.5-0.5B-agentic/agentic_val_sokoban.yaml"),
+):
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    cfg["transfer_backend"] = {"backend_name": None}
+    cfg["actor_train"]["strategy_args"] = {
+        "strategy_name": "fsdp2_train",
+        "strategy_config": {"fsdp_size": cfg["num_gpus_per_node"]},
+    }
+    inference_config = cfg["actor_infer"]["strategy_args"]["strategy_config"]
+    inference_config.setdefault("additional_config", {})["weight_nz_mode"] = 0
+    path.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
+```
+
+### 示例一：单节点流水线
+
+在 ROLL 仓库根目录运行官方单节点脚本，完成后返回上一级目录。
+
+```shell #test-setup id="run-frozen-lake"
+cd ROLL
+bash examples/agentic_demo/run_agentic_pipeline_frozen_lake_single_node_demo.sh
+cd ..
+```
+
+**检验运行结果。** 在 `ROLL` 的上一级目录运行以下python代码：
+
+```python #test id="verify-frozen-lake"
+from pathlib import Path
+
+import yaml
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-event_file = sorted(Path("ROLL/output/agentic_frozen_lake_npu").glob("*/events.out.tfevents.*"))[-1]
-metrics = EventAccumulator(str(event_file))
-metrics.Reload()
-
-print(f"FrozenLake 平均得分：{metrics.Scalars('critic/score/mean')[-1].value:.3f}")
+config = Path("ROLL/examples/agentic_demo/agent_val_frozen_lake_single_node_demo.yaml")
+cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+log_dir = Path("ROLL") / cfg["tracker_kwargs"]["log_dir"] / cfg["exp_name"]
+latest = max(run for run in log_dir.glob("????????-??????") if run.is_dir())
+metrics = EventAccumulator(str(latest)).Reload()
+score = metrics.Scalars("critic/score/mean")[-1]
+print(f"FrozenLake 训练步：{score.step}，平均得分：{score.value:.3f}")
 ```
 
-输出结果如下：
+预期输出格式如下，训练步和平均得分以实际结果为准。
 
-```shell #test-result id="verify-output" fuzzy='xxx'
-FrozenLake 平均得分：xxx
+```shell #test-result id="verify-frozen-lake" fuzzy='xxx'
+FrozenLake 训练步：xxx，平均得分：xxx
 ```
 
-```{admonition} Note
-:class: note
-输出中的 `xxx` 为本次训练实际得到的平均得分，随训练随机性变化
+### 示例二：agentic pipeline
+
+使用配置文件执行 agentic pipeline
+
+```shell #test-setup id="run-sokoban"
+cd ROLL
+python examples/start_agentic_pipeline.py \
+    --config_path qwen2.5-0.5B-agentic \
+    --config_name agentic_val_sokoban
+cd ..
+```
+
+**检验运行结果。** 运行下面python代码：
+```python #test id="verify-sokoban"
+from pathlib import Path
+
+import yaml
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+config = Path("ROLL/examples/qwen2.5-0.5B-agentic/agentic_val_sokoban.yaml")
+cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+log_dir = Path("ROLL") / cfg["tracker_kwargs"]["log_dir"] / cfg["exp_name"]
+latest = max(run for run in log_dir.glob("????????-??????") if run.is_dir())
+metrics = EventAccumulator(str(latest)).Reload()
+score = metrics.Scalars("critic/score/mean")[-1]
+print(f"Sokoban 训练步：{score.step}，平均得分：{score.value:.3f}")
+```
+
+预期输出格式如下，训练步和平均得分以实际结果为准。
+
+```shell #test-result id="verify-sokoban" fuzzy='xxx'
+Sokoban 训练步：xxx，平均得分：xxx
 ```
 
 ## 外部链接

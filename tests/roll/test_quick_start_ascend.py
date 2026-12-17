@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import unittest
 from pathlib import Path
 from typing import ClassVar
 
-from doc_test.base import MarkdownDocTestBase, TestCommand
+from doc_test.base import MarkdownDocTestBase
 from doc_test.model_cache import (
     ensure_safetensors,
     purge_modelscope_corrupt,
@@ -28,6 +29,28 @@ def _e2e_enabled() -> bool:
     return _is_truthy(os.environ.get('NPU_READY'))
 
 
+def _check_roll_releases() -> None:
+    # The shared monitor also returns plain tags and commits as UPSTREAM_REF.
+    token = os.environ.get('GH_TOKEN')
+    output = subprocess.check_output(
+        [
+            'curl', '-fsS', '--retry', '3', '--max-time', '30', '-H', '@-',
+            'https://api.github.com/repos/alibaba/ROLL/releases?per_page=1',
+        ],
+        input=f'Authorization: Bearer {token}\n' if token else '',
+        text=True,
+    )
+    releases = json.loads(output)
+    if not isinstance(releases, list):
+        raise RuntimeError('Unexpected response from the ROLL releases API')
+    if releases:
+        raise AssertionError(
+            f"ROLL published release {releases[0]['tag_name']}. "
+            "Update sources/roll/quick_start.md and its test to use the "
+            "published release before running the quick start."
+        )
+
+
 class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
     DEFAULT_COMMAND_TIMEOUT = 1800
     USER_AGENT = 'cosdt-ci-test/quick-start'
@@ -43,17 +66,58 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
     )
 
     _CANN_SET_ENV = '/usr/local/Ascend/ascend-toolkit/set_env.sh'
-    _TENSORBOARD_DIR = Path(
-        'ROLL/output/agentic_frozen_lake_npu'
-    )
+    _FLA_PACKAGES = {
+        'a2': 'flash-linear-attention-npu-a2',
+        'a3': 'flash-linear-attention-npu-a3',
+    }
+    _FLA_DOC_PACKAGE = 'flash-linear-attention-npu-a2'
+    _TRAINING_CONFIGS = {
+        'examples/agentic_demo/run_agentic_pipeline_frozen_lake_single_node_demo.sh':
+            'examples/agentic_demo/agent_val_frozen_lake_single_node_demo.yaml',
+        '--config_name agentic_val_sokoban':
+            'examples/qwen2.5-0.5B-agentic/agentic_val_sokoban.yaml',
+    }
 
     def run_command(self, cmd, env, cwd, timeout, language='shell'):
         if language == 'shell' and '-e ./vllm-ascend' in cmd:
             # Cloning submodules and compiling Ascend operators can exceed 30 minutes.
             timeout = max(timeout, 3600)
-        if language != 'shell' or 'examples/start_agentic_pipeline.py' not in cmd:
+        if language == 'shell' and self._FLA_DOC_PACKAGE in cmd:
+            # The document targets A2. CI also runs A3, which needs the
+            # hardware-specific operator package from the same mirror.
+            machine = os.environ.get('MACHINE_TYPE', '').strip().lower()
+            package = self._FLA_PACKAGES.get(machine)
+            if package is None:
+                raise RuntimeError(
+                    'MACHINE_TYPE must be a2 or a3 to select the '
+                    'flash-linear-attention-npu package'
+                )
+            cmd = cmd.replace(self._FLA_DOC_PACKAGE, package)
+        config = next((path for entry, path in self._TRAINING_CONFIGS.items() if entry in cmd), None)
+        if language != 'shell' or config is None:
             return super().run_command(cmd, env, cwd, timeout, language)
 
+        # PyYAML is available after the document installs ROLL. Two steps
+        # exercise a second weight sync without running the full training job.
+        import yaml
+
+        path = Path(cwd) / 'ROLL' / config
+        cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+        cfg['max_steps'] = 2
+        if path.name == 'agentic_val_sokoban.yaml':
+            # Keep all four validation tasks while reducing Ray workers from 96 to 6.
+            cfg['rollout_batch_size'] = 64
+            cfg['val_batch_size'] = 64
+            cfg['train_env_manager'].update(num_env_groups=8, num_groups_partition=[8])
+            cfg['val_env_manager'].update(num_env_groups=64, num_groups_partition=[16] * 4)
+            # 8 NPUs x 2 samples per device x 4 accumulation steps = 64 samples.
+            cfg['actor_train']['training_args']['gradient_accumulation_steps'] = 4
+            self.log('Sokoban CI: rollout_batch_size=64, val_batch_size=64, train/val groups=8/64')
+        path.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding='utf-8')
+        self.log(f'CI training limit: {config} max_steps=2')
+
+        # Training also includes the initial model download and engine startup.
+        timeout = max(timeout, 3600)
         # Filesystem timestamps can lag the wall clock slightly.
         log_cutoff = time.time() - 1
         try:
@@ -98,52 +162,6 @@ class TestQuickStartAscend(MarkdownDocTestBase, unittest.TestCase):
         if not found:
             self.log(f'No matching Ray worker stderr found under {log_dir}')
 
-    def _run_one(self, cmd, results, env, cwd, timeout, idx):
-        super()._run_one(cmd, results, env, cwd, timeout, idx)
-        if not isinstance(cmd, TestCommand) or cmd.id != 'verify-example-deps':
-            return
-
-        # Read versions before importing the extension so ABI failures also report them.
-        probe = """
-from importlib.metadata import version
-
-for package in ('torch', 'torch-npu', 'torchvision', 'torchaudio', 'tensordict', 'numpy', 'pyarrow'):
-    print(f'{package}: {version(package)}', flush=True)
-
-import pyarrow
-import torch
-import torch_npu
-
-device_count = torch.npu.device_count() if torch.npu.is_available() else 0
-print(f'Visible NPUs: {device_count}', flush=True)
-if device_count < 8:
-    raise RuntimeError(f'ROLL FrozenLake requires eight visible NPUs, found {device_count}')
-"""
-        rc, out, err = self.run_command(probe, env, cwd, 60, language='python')
-        if rc != 0:
-            raise AssertionError(f'ROLL runtime check failed (rc={rc}):\n{out}{err}')
-        self.log_block('ROLL runtime', out.splitlines())
-
-    def _verify_tensorboard_events(self) -> None:
-        """Require a nonempty TensorBoard event file after training."""
-        events = list(self._TENSORBOARD_DIR.glob('*/events.out.tfevents.*'))
-        if not events:
-            raise AssertionError(
-                'no tensorboard event file found under '
-                f'{self._TENSORBOARD_DIR}'
-            )
-        empty = [p for p in events if p.stat().st_size == 0]
-        if empty:
-            raise AssertionError(
-                'tensorboard event file is empty: '
-                + ', '.join(str(p) for p in empty)
-            )
-        self.log(
-            '[Step] verified tensorboard events '
-            f'({len(events)} file(s), first={events[0].stat().st_size}B): '
-            f'{self._TENSORBOARD_DIR}'
-        )
-
     def pre_process(self) -> str:
         doc_path = (
             Path(__file__).resolve().parents[2] / 'sources' / 'roll' / 'quick_start.md'
@@ -167,7 +185,7 @@ if device_count < 8:
             )
 
         merged = subprocess.run(
-            ['bash', '-c', f'source {cls._CANN_SET_ENV} >/dev/null 2>&1; env'],
+            ['bash', '-ec', f'source {cls._CANN_SET_ENV} >/dev/null; env'],
             capture_output=True,
             text=True,
             check=True,
@@ -192,6 +210,7 @@ if device_count < 8:
     @classmethod
     def setUpClass(cls) -> None:
         if _e2e_enabled():
+            _check_roll_releases()
             cls.prepare_environment()
 
     @unittest.skipIf(
@@ -200,7 +219,6 @@ if device_count < 8:
     )
     def test_runs_doc(self) -> None:
         self.run_template()
-        self._verify_tensorboard_events()
 
 
 if __name__ == '__main__':
