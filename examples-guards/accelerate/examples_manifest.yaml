@@ -217,6 +217,9 @@ supported:
 
   # phi-2 无 CLI 参数，prompts 硬编；fp16 ≈5.4G。模型从 ModelScope
   # （microsoft/phi-2 同名镜像）plant 到 HF cache，冷缓存下载计入 timeout。
+  # timeout 放到 150 分钟：A2 侧有 plant（几分钟跑完），A3 侧没有预置缓存，
+  # 只能走 hf-mirror.com 下 5.5G 权重，实测 ~1.6 MB/s ≈ 57 分钟，
+  # 60 分钟的额度会正好卡在下载中途被 cancel（2026-12-17 实测）。
   - path: examples/inference/distributed/phi2.py
     profile: accelerate-infer-phi2
     runner: linux-aarch64-a2-1
@@ -225,11 +228,12 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     npu_devices: '0'
     overlay_args: []
-    timeout_minutes: 60
+    timeout_minutes: 150
 
   # stable_diffusion：example 用 fp32 权重 + torch_dtype=fp16（无 variant），
   # ModelScope AI-ModelScope/stable-diffusion-v1-5 的 safetensors 即够
   # （plant 时跳过 .bin/.ckpt 重复格式，~5.5G）；3 prompts 默认 50 步。
+  # timeout 同 phi2：A3 侧冷缓存要走 hf-mirror 下 5.5G。
   - path: examples/inference/distributed/stable_diffusion.py
     profile: accelerate-infer-sd
     runner: linux-aarch64-a2-1
@@ -238,7 +242,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     npu_devices: '0'
     overlay_args: []
-    timeout_minutes: 60
+    timeout_minutes: 150
 
 # VITS 语音生成：facebook/mms-tts-eng（~150M，ModelScope 同名镜像 plant）
   # + pokemon captions 数据集
@@ -255,6 +259,8 @@ supported:
 
   # LLaVA-NeXT-Video-7B-hf fp16 ≈14G（ModelScope 同名镜像 plant，冷缓存
   # 下载计入 timeout）+ malterei swift 视频数据集
+  # timeout 放到 240 分钟：A3 侧冷缓存要走 hf-mirror 下 14G 权重，按实测
+  # ~1.6 MB/s 约 2.4 小时，120 分钟不够（2026-12-17 实测卡在下载中途）。
   - path: examples/inference/distributed/llava_next_video.py
     profile: accelerate-infer-llava
     runner: linux-aarch64-a2-1
@@ -264,7 +270,7 @@ supported:
     npu_devices: '0'
     overlay_args:
       - --save_dir ${CI_OUTPUT_DIR}/llava
-    timeout_minutes: 120
+    timeout_minutes: 240
 
   # 多卡 launcher 验证：单进程 gather_for_metrics 返回本地 tensor（无 cross-rank 聚合），
   # example 本意场景缺失。a2-2 实跑 torchrun --nproc-per-node 2 多卡全 3 epochs exit 0。
