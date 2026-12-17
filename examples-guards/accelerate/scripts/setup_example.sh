@@ -215,18 +215,34 @@ hub_root = Path(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingfa
 repo_dir = f"models--{repo.replace('/', '--')}"
 refs = hub_root / repo_dir / "refs" / "main"
 
-if not refs.is_file():
-    print(f"{repo}: planted snapshot absent, downloading from huggingface.co", flush=True)
-    from huggingface_hub import snapshot_download
-    snapshot_download(repo)
-    if not refs.is_file():
-        raise SystemExit(f"{repo}: download did not materialize refs/main")
 
-sha = refs.read_text().strip()
-snap = hub_root / repo_dir / "snapshots" / sha
-missing = [f for f in must_have if not (snap / f).is_file()]
+def snapshot_dir():
+    if not refs.is_file():
+        return None
+    return hub_root / repo_dir / "snapshots" / refs.read_text().strip()
+
+
+def missing_files(snap):
+    if snap is None:
+        return list(must_have)
+    return [f for f in must_have if not (snap / f).is_file()]
+
+
+snap = snapshot_dir()
+missing = missing_files(snap)
 if missing:
-    raise SystemExit(f"{repo}: seeded snapshot missing {missing}")
+    # refs/main 在、权重不在 = 上次下载被 503/超时打断留下的残骸（A3 池子上
+    # huggingface.co 返回 503，第一轮跑完就留下这种状态；下一轮 validate
+    # 会看到 refs/main 却找不到权重）。重下缺的文件即可，不整仓重下：
+    # allow_patterns 顺带捞上配置文件，跳过 .bin/.ckpt 重复格式。
+    print(f"{repo}: snapshot incomplete ({missing}), downloading the missing files",
+          flush=True)
+    from huggingface_hub import snapshot_download
+    snapshot_download(repo, allow_patterns=list(must_have) + ["*.json", "*.txt", "*.model"])
+    snap = snapshot_dir()
+    missing = missing_files(snap)
+    if missing:
+        raise SystemExit(f"{repo}: snapshot still missing {missing}")
 print(f"{repo} seeded snapshot OK: {snap}")
 
 # tts / llava additionally need their datasets, which are NOT on
