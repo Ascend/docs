@@ -1,4 +1,20 @@
 version: 1
+# A3 看护：每条 supported 条目都带 a3_runner / a3_image，引擎据此派生
+# 第二套矩阵（run-example-a3 job）。accelerate 的 example 只走
+# accelerate/transformers 的设备无关路径，A3 沿用与 A2 相同的用例集合、
+# overlay 参数和 launcher；卡数沿用其他项目的映射惯例：
+#   a2-1 / a2-2 → linux-aarch64-a3-800i-ascend-docs-fed-2
+#   a2-4        → linux-aarch64-a3-800i-ascend-docs-fed-4
+#   a2-8        → linux-aarch64-a3-800i-ascend-docs-fed-8
+# npu_devices 把可见卡数钉死（A2 与 A3 一致）：A3 的 fed-2 runner 往
+# 容器里放 2 张卡（npu-smi: phy 5/6，Ascend910，64G HBM），a2-1 只有 1 张；
+# 不钉的话同一条用例在两个池子里看到的拓扑不同（launcher 的 nproc 也跟
+# 着变）。钉法与 deepspeed 看护一致：取前 N 张。
+# A3 侧的其它前提与 accelerate quick-start 的 A3 腿一致（同一台 runner、
+# 同一套 torch 2.9.0+cpu / torch_npu 2.9.0.post2 栈、accelerate 源码安装
+# 、accelerate launch --num_processes 2 + gather_for_metrics + 跨卡
+# device_map 均已在 A3 上跑通）。example 本身不碰 CUDA，走的是 accelerate
+# /transformers 的设备无关路径，所以 A3 直接复用 A2 的用例集合。
 scan:
   root: examples
   include_extensions: ['.sh', '.py']
@@ -11,6 +27,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -18,6 +37,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -25,6 +47,9 @@ supported:
     profile: accelerate-cv
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       # argparse required=True，不传直接 argparse 报错。cv_example.py 用
       # os.listdir(data_dir) + ".jpg" 过滤，data_dir 必须直接含 .jpg；
@@ -35,6 +60,9 @@ supported:
     profile: accelerate-cv
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       # argparse required=True + 同 cv_example.py 布局：images/ 子目录
       - --data_dir ${TARGET_ROOT}/fixtures/pets/images
@@ -44,6 +72,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -51,6 +82,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -58,6 +92,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       # argparse default=None → 不做 checkpoint，显式开 epoch 级落盘
       - --checkpointing_steps epoch
@@ -69,6 +106,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -76,6 +116,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       # argparse store_true：默认不打 tracker；显式开启走通 tracker 路径
       # （默认 TensorBoard addon，env 已配 WANDB_DISABLED 避免 wandb 拉远端）
@@ -88,6 +131,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -95,6 +141,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -106,6 +155,9 @@ supported:
     profile: accelerate-nlp-ar
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --gradient_accumulation_steps 4
     timeout_minutes: 60
@@ -128,6 +180,9 @@ supported:
     profile: accelerate-ds
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     launcher: accelerate-deepspeed
     overlay_args:
       - --model_name_or_path HuggingFaceTB/SmolLM-360M
@@ -146,6 +201,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 30
 
@@ -155,6 +213,9 @@ supported:
     profile: accelerate-infer-phi2
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 60
 
@@ -165,6 +226,9 @@ supported:
     profile: accelerate-infer-sd
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args: []
     timeout_minutes: 60
 
@@ -174,6 +238,9 @@ supported:
     profile: accelerate-infer-tts
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --output_path ${CI_OUTPUT_DIR}/tts
     timeout_minutes: 60
@@ -184,6 +251,9 @@ supported:
     profile: accelerate-infer-llava
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --save_dir ${CI_OUTPUT_DIR}/llava
     timeout_minutes: 120
@@ -195,6 +265,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     launcher: torchrun
     overlay_args: []
     timeout_minutes: 30
@@ -207,6 +280,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     launcher: torchrun
     overlay_args: []
     timeout_minutes: 30
@@ -218,6 +294,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     launcher: torchrun
     overlay_args: []
     timeout_minutes: 30
@@ -231,6 +310,9 @@ supported:
     profile: accelerate-nlp
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     launcher: torchrun
     overlay_args:
       - --model_name_or_path bert-base-cased
