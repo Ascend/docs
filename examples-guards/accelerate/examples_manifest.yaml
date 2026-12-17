@@ -62,7 +62,10 @@ supported:
       # argparse required=True，不传直接 argparse 报错。cv_example.py 用
       # os.listdir(data_dir) + ".jpg" 过滤，data_dir 必须直接含 .jpg；
       - --data_dir ${TARGET_ROOT}/fixtures/pets/images
-    timeout_minutes: 30
+    # timeout 放到 60 分钟：A3 侧冷缓存要走 hf-mirror 下 timm resnet50d
+    # 权重 + oxford-iiit-pet，镜像限流时重试要时间（2026-12-17 实测卡在
+    # 权重下载上直到 job 超时）。
+    timeout_minutes: 60
 
   - path: examples/complete_cv_example.py
     profile: accelerate-cv
@@ -74,7 +77,7 @@ supported:
     overlay_args:
       # argparse required=True + 同 cv_example.py 布局：images/ 子目录
       - --data_dir ${TARGET_ROOT}/fixtures/pets/images
-    timeout_minutes: 30
+    timeout_minutes: 60
 
   - path: examples/by_feature/gradient_accumulation.py
     profile: accelerate-nlp

@@ -143,6 +143,33 @@ raise SystemExit(
   pip_ascend torch==2.9.0 torch_npu==2.9.0.post2
 }
 
+# 写出 HF 下载重试助手。A3 池子只能走 hf-mirror.com，而镜像对匿名 'api'
+# 限流（429 Too Many Requests: you have reached your 'api' rate limit），
+# 偶发还会卡在下载上（2026-12-17 A3 腿实测：cross_validation [a3] 撞 429，
+# cv_example [a3] 挂在 timm 权重下载上直到 job 超时）。重试几次比直接失败稳。
+write_hf_retry_helper() {
+  cat > "${GITHUB_WORKSPACE}/hf_retry.py" <<'PY'
+"""Retry helper for Hugging Face downloads (the mirror rate-limits)."""
+import time
+
+
+def retry(fn, attempts=6, base_sleep=20, what="download"):
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - retry every failure
+            last = exc
+            if attempt == attempts:
+                break
+            wait = base_sleep * attempt
+            print(f"{what}: attempt {attempt}/{attempts} failed ({exc!r}), "
+                  f"retrying in {wait}s", flush=True)
+            time.sleep(wait)
+    raise SystemExit(f"{what}: giving up after {attempts} attempts: {last!r}")
+PY
+}
+
 # Smoke-validate the planted NLP assets by actually loading them (all
 # cache hits, no network): bert-base-cased via the bare hardcoded id,
 # then MRPC through datasets. This is the pre-2026-09-16 behavior,
@@ -150,14 +177,19 @@ raise SystemExit(
 validate_nlp_assets() {
   python - <<'PY'
 import os
+import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+from hf_retry import retry
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
-tok = AutoTokenizer.from_pretrained("bert-base-cased")
+tok = retry(lambda: AutoTokenizer.from_pretrained("bert-base-cased"),
+            what="bert-base-cased tokenizer")
 print("bert-base-cased tokenizer OK, vocab_size:", tok.vocab_size)
-model = AutoModelForSequenceClassification.from_pretrained("bert-base-cased", num_labels=2)
+model = retry(lambda: AutoModelForSequenceClassification.from_pretrained(
+    "bert-base-cased", num_labels=2), what="bert-base-cased model")
 print("bert-base-cased model OK, params:", sum(p.numel() for p in model.parameters()) / 1e6, "M")
 from datasets import load_dataset
-ds = load_dataset("nyu-mll/glue", "mrpc")
+ds = retry(lambda: load_dataset("nyu-mll/glue", "mrpc"), what="mrpc dataset")
 print("mrpc splits:", {k: len(v) for k, v in ds.items()})
 PY
 }
@@ -166,12 +198,18 @@ PY
 validate_ar_assets() {
   python - <<'PY'
 import os
+import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+from hf_retry import retry
 from transformers import AutoModelForCausalLM, AutoTokenizer
-AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-360M")
-AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM-360M")
+retry(lambda: AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-360M"),
+      what="SmolLM-360M tokenizer")
+retry(lambda: AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM-360M"),
+      what="SmolLM-360M model")
 from datasets import load_dataset
-ds = load_dataset("Salesforce/wikitext", "wikitext-2-v1")
+ds = retry(lambda: load_dataset("Salesforce/wikitext", "wikitext-2-v1"),
+           what="wikitext-2-v1 dataset")
 print("smollm OK, wikitext-2 splits:", {k: len(v) for k, v in ds.items()})
 PY
 }
@@ -238,7 +276,11 @@ if missing:
     print(f"{repo}: snapshot incomplete ({missing}), downloading the missing files",
           flush=True)
     from huggingface_hub import snapshot_download
-    snapshot_download(repo, allow_patterns=list(must_have) + ["*.json", "*.txt", "*.model"])
+    sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+    from hf_retry import retry
+    retry(lambda: snapshot_download(
+        repo, allow_patterns=list(must_have) + ["*.json", "*.txt", "*.model"]),
+        what=f"{repo} snapshot")
     snap = snapshot_dir()
     missing = missing_files(snap)
     if missing:
@@ -282,10 +324,13 @@ prepare_pets_data() {
   mkdir -p "$dst"
   python - <<PY
 import os
+import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+from hf_retry import retry
 from datasets import load_dataset
 DST = "$dst"
-ds = load_dataset("timm/oxford-iiit-pet")
+ds = retry(lambda: load_dataset("timm/oxford-iiit-pet"), what="oxford-iiit-pet dataset")
 n = 0
 for split in ("train", "test"):
     for r in ds[split]:
@@ -299,6 +344,31 @@ for split in ("train", "test"):
 print(f"wrote {n} images to {DST}")
 PY
   echo "pets dataset ready: $(ls "$dst" | wc -l) files"
+}
+
+# Pre-stage the timm ResNet50d weights that cv_example.py loads
+# (create_model("resnet50d", pretrained=True)). A2 hits the seeded cache; A3
+# has to pull them from the mirror, and a stalled transfer there used to hang
+# the whole example until the job timeout (2026-12-17 A3 腿实测). Staging
+# them here (with retries) turns the example's own fetch into a cache hit.
+stage_timm_weights() {
+  python - <<'PY'
+import os
+import sys
+os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+from hf_retry import retry
+from timm import create_model
+
+
+def load():
+    model = create_model("resnet50d", pretrained=True)
+    print("timm resnet50d weights OK, params:",
+          sum(p.numel() for p in model.parameters()) / 1e6, "M")
+
+
+retry(load, what="timm resnet50d weights")
+PY
 }
 
 setup_accelerate-nlp() {
@@ -384,6 +454,7 @@ print('timm', timm.__version__,
       '/ torchvision', torchvision.__version__)
 "
   prepare_pets_data
+  stage_timm_weights
 }
 
 # Shared pip stack for the four inference/distributed examples. Each
@@ -470,6 +541,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 select_pip_index
 select_hf_endpoint
 select_datasets_cache
+write_hf_retry_helper
 python -m pip install -U pip setuptools wheel
 ensure_torch_stack
 
