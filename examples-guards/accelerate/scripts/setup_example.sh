@@ -420,6 +420,23 @@ supported_profiles() {
     | paste -sd' ' -
 }
 
+# A3 池子的 ~/.cache 是跨 job 共享的卷：并发 job 同时 build 同一个 dataset
+# 时，datasets 的 builder 临时目录（<hash>.incomplete）会被另一个 job 删掉，
+# 报 FileNotFoundError: .../nyu-mll___glue/mrpc/0.0.0/<sha>.incomplete/
+# dataset_info.json（2026-12-17 A3 腿实测：nlp_example [a3] 通过、
+# complete_nlp_example [a3] 失败，两个 job 只差 9 秒）。A3 侧改用 per-job
+# 的 datasets 缓存目录；A2 侧的 MRPC / wikitext / oxford-iiit-pet 在共享卷
+# 里有预置缓存（plant），换成 per-job 会丢掉预置、白白重下一遍。
+select_datasets_cache() {
+  if [[ "${RUNNER_NAME:-}" != *a3* ]]; then
+    return
+  fi
+  export HF_DATASETS_CACHE="${GITHUB_WORKSPACE}/.hf-datasets"
+  mkdir -p "$HF_DATASETS_CACHE"
+  echo "HF_DATASETS_CACHE=$HF_DATASETS_CACHE" >> "$GITHUB_ENV"
+  echo "datasets cache (per-job): $HF_DATASETS_CACHE"
+}
+
 if ! declare -F "setup_${PROFILE}" >/dev/null 2>&1; then
   echo "unknown profile: ${PROFILE} (supported: $(supported_profiles))" >&2
   exit 1
@@ -436,6 +453,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 select_pip_index
 select_hf_endpoint
+select_datasets_cache
 python -m pip install -U pip setuptools wheel
 ensure_torch_stack
 
