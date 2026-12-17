@@ -16,11 +16,112 @@ pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
+# pip 源按顺序探测，取第一个有响应的：
+#   1) 集群内 pip 缓存（deepspeed 看护在 A3 池子上就是走它，实测 8 MB/s）
+#   2) 华为云镜像（tensordict 看护在 A3 池子上用它）
+#   3) 阿里云 / 清华公网镜像
+# 公网出口在两个池子上都只有 ~250 kB/s（2026-12-17 实测：torch 104MB 下
+# 7.5 分钟），setup 光装栈就吃掉大半 timeout；集群内缓存能把这步压到
+# 1 分钟内。探不到就顺延下一个；一个都探不到时退回公网镜像并告警
+# （让 pip 自己报更具体的错，别在探测这一步就退出）。
 select_pip_index() {
-  # The in-cluster pip cache was decommissioned; use the public mirror.
-  export PIP_INDEX_URL="${FALLBACK_PIP_INDEX:-${ALIYUN_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple}}"
+  local candidate
+  for candidate in \
+      "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
+      "https://repo.huaweicloud.com/repository/pypi/simple" \
+      "${ALIYUN_PIP_INDEX}" \
+      "https://pypi.tuna.tsinghua.edu.cn/simple"; do
+    if python - "$candidate" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    # Any HTTP status means the index answered; 5xx means it is broken.
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    # TLS trust issue, not a connectivity issue: the host is reachable.
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    if isinstance(exc.reason, ssl.SSLError):
+        sys.exit(0)
+    # DNS failure / connection refused / timeout.
+    sys.exit(1)
+except Exception:
+    sys.exit(1)
+PY
+    then
+      export PIP_INDEX_URL="$candidate"
+      case "$candidate" in
+        http://cache-service.*)
+          export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local"
+          ;;
+        *)
+          unset PIP_TRUSTED_HOST
+          ;;
+      esac
+      echo "pip index: $PIP_INDEX_URL"
+      return
+    fi
+    echo "pip index candidate unreachable, skipping: $candidate" >&2
+  done
+  echo "no pip index candidate answered, falling back to ${ALIYUN_PIP_INDEX}" >&2
+  export PIP_INDEX_URL="${ALIYUN_PIP_INDEX}"
   unset PIP_TRUSTED_HOST
   echo "pip index: $PIP_INDEX_URL"
+}
+
+# huggingface.co 只有 A2 池子能直连；A3 池子返回 503 Service Unavailable
+# （2026-12-17 A3 腿实测：validate_nlp_assets 挂在
+# "We couldn't connect to 'https://huggingface.co'"），改走国内镜像
+# hf-mirror.com（slime / deepspeed 看护在 A3 上就是这么干的）。写进
+# GITHUB_ENV，让 run 阶段继承——example 自己也会在运行时拉模型/数据集。
+select_hf_endpoint() {
+  local endpoint=https://huggingface.co
+  if ! hf_endpoint_reachable "$endpoint"; then
+    endpoint=https://hf-mirror.com
+    if ! hf_endpoint_reachable "$endpoint"; then
+      echo "neither huggingface.co nor hf-mirror.com answered; keeping $endpoint" >&2
+    fi
+  fi
+  export HF_ENDPOINT="$endpoint"
+  echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
+  # The mirror does not serve Xet chunks; huggingface.co does (the engine
+  # keeps Xet on so xet-backed repos download in parallel).
+  if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
+    export HF_HUB_DISABLE_XET=1
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
+  fi
+  echo "hugging face endpoint: $HF_ENDPOINT"
+}
+
+hf_endpoint_reachable() {
+  python - "$1" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1].rstrip('/') + '/api/models/bert-base-cased'
+try:
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    if isinstance(exc.reason, ssl.SSLError):
+        sys.exit(0)
+    sys.exit(1)
+except Exception:
+    sys.exit(1)
+PY
 }
 
 ensure_torch_stack() {
@@ -328,16 +429,13 @@ TARGET_ROOT="${TARGET_ROOT:?TARGET_ROOT is required}"
 GITHUB_WORKSPACE="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
 GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
-# Runners can now reach huggingface.co directly: leave HF_ENDPOINT and
-# Xet at their defaults (no HF_HUB_DISABLE_XET override) so any residual
-# download goes straight to HF, xet-backed repos included.
-
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PIP_CONSTRAINT="$(cd "$HERE/.." && pwd)/constraints-npu.txt"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 select_pip_index
+select_hf_endpoint
 python -m pip install -U pip setuptools wheel
 ensure_torch_stack
 
