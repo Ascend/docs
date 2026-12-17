@@ -19,6 +19,9 @@ supported:
   # flux1-dev.safetensors 与 ae.safetensors）。FLUX.1-dev 在 HF 为 gated
   # repo 且本仓无 HF_TOKEN，HF 一腿必然 401，实际由 ModelScope 同布局镜像
   # 投递；
+  # 分布式变体（torchrun 4 卡 ulysses/ring/usp）在 NPU 上不可行：FLUX.1-dev
+  # 序列并行不分片权重，单 rank ~28.9GB 超过 32GB 910B4 可用显存；
+  # Z-Image-Turbo 受 diffusers 复数算子缺口阻塞（上游 PR #12979 未合入）。
   # --attn-config _native_npu is the NPU attention backend; --cache-config
   # DBCache exercises cache-dit's DBCache path.
   - path: examples/generate.py
@@ -26,6 +29,8 @@ supported:
     runner: linux-aarch64-a2-1
     npu_devices: '0'
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       # 位置参数：选择 FLUX.1-dev 模型（unified CLI 的 model name，非 --flag）
       - flux
@@ -60,25 +65,6 @@ unsupported:
   - examples/api/run_cache_refresh_wan_2.2.py
   - examples/api/run_steps_mask.py
   - examples/api/run_transformer_only.py
-  # --- examples/generate.py 分布式变体（torchrun 4 卡，ulysses/ring/usp，
-  # README "Distributed Inference"）：两条模型路线在 NPU 上均不可行，
-  # 上游适配后移回：
-  # 1) FLUX.1-dev：序列并行不分片权重，每个 rank 须装载完整 pipeline，
-  #    ~28.9GB bf16 超出 32GB 910B4 单卡可用显存（29.49GB；run
-  #    36657738934：4 rank 全部在 pipe.to(device) OOM）。加卡无效
-  #    （8 卡同样 OOM，权重不随卡数分摊）；--cpu-offload 在 torchrun
-  #    多进程下上游未验证。
-  # 2) Z-Image-Turbo（~19GB，显存适配，run 36660209993 已完成加载并
-  #    进入 warmup）：diffusers Z-Image 的 RoPE 频率表为 complex64
-  #    （torch.polar 预计算，按位置 id 索引），torch_npu 的 aclnnIndex
-  #    无 DT_COMPLEX64 kernel，warmup 第一步即崩（EZ1001, error
-  #    161002）；attention processor 的复数乘法同样存在缺口。上游官方
-  #    NPU 适配：https://github.com/huggingface/diffusers/pull/12979
-  #    （draft 未合入；cache-dit docs/supported_matrix/ASCEND_NPU.md
-  #    亦注明需合入该 PR 后方可支持 Z-Image-Turbo）。PR 合入后恢复
-  #    条目并补 setup 的模型下载即可（torchrun -m cache_dit.generate +
-  #    zimage_turbo），无需本地补丁。
-  - examples/generate.py
   # --- examples/ptq/flux2_svdq_ptq.py：依赖 svdq CUDA kernel 扩展
   #（cache_dit.kernels.svdq_extension_is_available），NPU 环境不可用。
   - examples/ptq/flux2_svdq_ptq.py

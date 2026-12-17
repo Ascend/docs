@@ -37,6 +37,59 @@ export PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"
 export PIP_TRUSTED_HOST="repo.huaweicloud.com"
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
+# Redirect run_greedy.py's wikitext dataset at interpreter startup without
+# editing the upstream checkout. huggingface_hub rejects the bare dataset id
+# when datasets resolves metadata over hf://, so redirect to the namespaced
+# repo and retry mirror 429s.
+install_wikitext_shim() {
+  local shim_dir="$GITHUB_WORKSPACE/.ci/transformers-sitecustomize"
+  mkdir -p "$shim_dir"
+  cat > "$shim_dir/sitecustomize.py" <<'PY'
+import datasets as _datasets
+
+_original_load_dataset = _datasets.load_dataset
+
+
+def _patched_load_dataset(path, *args, **kwargs):
+    if path == "wikitext":
+        path = "Salesforce/wikitext"
+        import time
+        from huggingface_hub.errors import HfHubHTTPError
+
+        for attempt in range(3):
+            try:
+                return _original_load_dataset(path, *args, **kwargs)
+            except HfHubHTTPError as exc:
+                response = getattr(exc, "response", None)
+                if getattr(response, "status_code", None) != 429 or attempt == 2:
+                    raise
+                try:
+                    wait = float(response.headers.get("Retry-After", ""))
+                except (TypeError, ValueError):
+                    wait = 15.0 * (attempt + 1)
+                wait = max(1.0, min(wait, 120.0))
+                print(f"wikitext metadata rate-limited; retry {attempt + 1}/2 in {wait:.0f}s", flush=True)
+                time.sleep(wait)
+    return _original_load_dataset(path, *args, **kwargs)
+
+
+_datasets.load_dataset = _patched_load_dataset
+PY
+  echo "PYTHONPATH=$shim_dir${PYTHONPATH:+:$PYTHONPATH}" >> "$GITHUB_ENV"
+  echo "installed wikitext runtime redirect in $shim_dir"
+}
+
+# A3 池只能经 hf-mirror 访问 Hugging Face，Xet 数据面不在 HF_ENDPOINT 上。
+if [[ "${RUNNER_NAME:-}" == linux-aarch64-a3-* ]]; then
+  export HF_ENDPOINT=https://hf-mirror.com
+  export HF_HUB_DISABLE_XET=1
+  {
+    echo "HF_ENDPOINT=$HF_ENDPOINT"
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET"
+  } >> "$GITHUB_ENV"
+  install_wikitext_shim
+fi
+
 python -m pip install -U pip
 # The Ascend image normally contains a compatible torch/torch_npu pair. Reuse
 # it when possible because these wheels are large; install only on a missing
@@ -68,7 +121,7 @@ python -m pip install "${DEPS[@]}" "datasets==3.6.0"
 # GenerationConfig.validate(strict=True) 会在 trainer.save_model() 阶段判为非法
 # （`pad_token_id` should be positive but got -1），训练跑完也存不下产物。
 # tiny-random-gpt2 的 pad_token_id 与 eos_token_id 同为 98，同一份上游脚本无需
-# 打补丁。引擎不设 HF_ENDPOINT、也不禁用 Xet，下载直连 huggingface.co。
+# 打补丁。A2 直连 huggingface.co，A3 经 hf-mirror 并关闭 Xet。
 # run_greedy.py 是唯一 supported 条目，下载失败直接让 job 失败，不像以前那样
 # 降级成 warning。
 if TINY_LM=$(python - <<'PY'

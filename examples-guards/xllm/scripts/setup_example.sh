@@ -44,27 +44,68 @@ supported_profiles() {
 }
 
 # Resolve one example model into $2 (shell var + GITHUB_ENV) from the
-# shared runner cache. Warm path is zero-network: the HF hub-cache
-# layout (refs/main = real HF sha, real files) is resolved in place.
-# Cold-cache self-heal (first run or a model added since): pull once
-# with huggingface_hub via HF_ENDPOINT (defaults to the hf-mirror
-# mirror) - no local_dir, so it lands back in the shared hub-cache
-# layout and every later run is a hit. No ModelScope fallback: HF is
-# the single download channel; a failure here fails the setup loudly
-# so the cache gap stays visible.
+# shared runner cache. A2 uses the HF hub-cache path: warm hits are
+# zero-network (refs/main = real HF sha, real files), cold pulls go
+# through HF_ENDPOINT (defaults to hf-mirror) into the same layout.
+# A3 uses ModelScope: the 15GB model hits hf-mirror egress throttling,
+# and parallel legs writing one shared HF cache corrupt its blobs. The
+# ModelScope download lands in a per-job staging dir and is published
+# under a mkdir lock, so concurrent legs wait instead of racing.
 # Replaces the legacy /data/ci-cache/modelscope bind-mount +
 # in-setup modelscope download (the engine mounts no project volumes).
 resolve_model() {
   local hf_id="$1" var="$2"
-  export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+  local source="huggingface"
+  if [[ "${RUNNER_NAME:-}" == linux-aarch64-a3-* ]]; then
+    source="modelscope"
+    python -m pip install "modelscope==1.37.0"
+  else
+    export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+  fi
   local resolved
-  resolved=$(python3 - "$hf_id" <<'PY' | tee /dev/stderr | sed -n "s/^RESOLVED=//p" | tail -n 1
+  resolved=$(python3 - "$hf_id" "$source" <<'PY' | tee /dev/stderr | sed -n "s/^RESOLVED=//p" | tail -n 1
+import glob
+import json
 import os
+import shutil
 import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
 
 model_id = sys.argv[1]
+source = sys.argv[2]
 hf_home = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
 repo_dir = os.path.join(hf_home, "hub", "models--" + model_id.replace("/", "--"))
+
+
+def nonempty_file(path):
+    return os.path.isfile(path) and os.path.getsize(path) > 0
+
+
+def weights_complete(snap):
+    # An interrupted download leaves a snapshot without weights; xllm
+    # aborts when no *.safetensors file is found there.
+    index = os.path.join(snap, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        try:
+            with open(index) as fh:
+                weight_map = json.load(fh).get("weight_map", {})
+        except (OSError, ValueError):
+            return False
+        if not weight_map:
+            return False
+        return all(nonempty_file(os.path.join(snap, shard))
+                   for shard in set(weight_map.values()))
+    return any(nonempty_file(path)
+               for path in glob.glob(os.path.join(snap, "*.safetensors")))
+
+
+def complete_model_dir(path):
+    return (nonempty_file(os.path.join(path, "config.json"))
+            and weights_complete(path))
 
 
 def cached_snapshot():
@@ -74,22 +115,112 @@ def cached_snapshot():
     with open(refs) as fh:
         sha = fh.read().strip()
     snap = os.path.join(repo_dir, "snapshots", sha)
-    if os.path.isdir(snap) and os.listdir(snap):
-        return snap
-    return None
+    if not (os.path.isdir(snap) and os.listdir(snap)):
+        return None
+    if not complete_model_dir(snap):
+        print(f"{model_id}: cached snapshot lacks config/weights; refilling",
+              flush=True)
+        return None
+    return snap
 
 
-snapshot = cached_snapshot()
-if snapshot is not None:
-    print(f"{model_id}: shared-cache hit -> {snapshot}", flush=True)
-else:
+def resolve_huggingface():
+    snapshot = cached_snapshot()
+    if snapshot is not None:
+        print(f"{model_id}: shared-cache hit -> {snapshot}", flush=True)
+        return snapshot
     print(f"{model_id}: not in the shared cache ({repo_dir}); filling it via HF",
           flush=True)
     from huggingface_hub import snapshot_download
 
     snapshot = snapshot_download(model_id)
     print(f"filled shared cache: {snapshot}", flush=True)
+    return snapshot
 
+
+def resolve_modelscope():
+    root = Path(hf_home) / "modelscope"
+    target = root / model_id
+    marker = target / ".guard-complete"
+    if marker.is_file() and complete_model_dir(target):
+        print(f"{model_id}: shared-cache hit -> {target}", flush=True)
+        return str(target)
+    print(f"{model_id}: not in the shared cache ({target}); filling it via ModelScope",
+          flush=True)
+    from modelscope import snapshot_download
+
+    lock = root / "guard-locks" / (model_id.replace("/", "--") + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        try:
+            os.mkdir(lock)
+            break
+        except FileExistsError:
+            try:
+                idle = time.time() - lock.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if idle >= 300:
+                stale = lock.with_name(f"{lock.name}.stale-{uuid.uuid4().hex}")
+                try:
+                    os.rename(lock, stale)
+                    shutil.rmtree(stale, ignore_errors=True)
+                except OSError:
+                    pass
+                continue
+            print(f"{model_id}: waiting for ModelScope cache lock", flush=True)
+            time.sleep(10)
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.wait(30):
+            try:
+                os.utime(lock)
+            except OSError:
+                return
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+    try:
+        if marker.is_file() and complete_model_dir(target):
+            print(f"{model_id}: shared-cache hit -> {target}", flush=True)
+            return str(target)
+        staging_root = root / "guard-staging"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=target.name + "-", dir=staging_root))
+        try:
+            snap = Path(snapshot_download(model_id, cache_dir=str(staging)))
+            if not complete_model_dir(snap):
+                raise RuntimeError(
+                    f"{model_id}: downloaded snapshot lacks config/weights")
+            target.mkdir(parents=True, exist_ok=True)
+            for item in sorted(snap.rglob("*")):
+                rel = item.relative_to(snap)
+                if (not item.is_file()
+                        or rel.parts[0] in {".mdl", ".msc", ".mv"}):
+                    continue
+                dest = target / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(item, dest)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        if not complete_model_dir(target):
+            raise RuntimeError(
+                f"{model_id}: published snapshot lacks config/weights")
+        marker.write_text("ok")
+        print(f"filled shared cache: {target}", flush=True)
+        return str(target)
+    finally:
+        stop.set()
+        try:
+            os.rmdir(lock)
+        except OSError:
+            pass
+
+
+if source == "modelscope":
+    snapshot = resolve_modelscope()
+else:
+    snapshot = resolve_huggingface()
 print(f"RESOLVED={snapshot}", flush=True)
 PY
 )
