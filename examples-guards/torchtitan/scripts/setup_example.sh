@@ -16,9 +16,54 @@ set -euo pipefail
 PROFILE="$1"
 
 # The examples engine no longer ships a pip cache; use the public mirrors.
-export PIP_INDEX_URL="https://mirrors.aliyun.com/pypi/simple"
 export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi"
 export PIP_TRUSTED_HOST="mirrors.aliyun.com,repo.huaweicloud.com,pypi.org"
+
+# pip 源按顺序探测：集群内缓存（8 MB/s）→ 华为云 → 阿里云 → 清华。
+# 公网出口只有 ~250 kB/s，A3 池子上装 requirements.txt 就要十几分钟。
+select_pip_index() {
+    local candidate
+    for candidate in \
+        "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
+        "https://repo.huaweicloud.com/repository/pypi/simple" \
+        "https://mirrors.aliyun.com/pypi/simple" \
+        "https://pypi.tuna.tsinghua.edu.cn/simple"; do
+        if python - "$candidate" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
+except Exception:
+    sys.exit(1)
+PY
+        then
+            export PIP_INDEX_URL="$candidate"
+            case "$candidate" in
+                http://cache-service.*)
+                    export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local,$PIP_TRUSTED_HOST"
+                    ;;
+                *)
+                    ;;
+            esac
+            echo "pip index: $PIP_INDEX_URL"
+            return
+        fi
+        echo "pip index candidate unreachable, skipping: $candidate" >&2
+    done
+    export PIP_INDEX_URL="https://mirrors.aliyun.com/pypi/simple"
+    echo "pip index: $PIP_INDEX_URL (fallback)"
+}
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$HERE/.." && pwd)"
@@ -63,6 +108,7 @@ setup_torchtitan() {
     echo "== setup: torchtitan profile =="
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
+    select_pip_index
     python -m pip install -U pip setuptools wheel
 
     # torch + torch_npu (aarch64 wheels).
