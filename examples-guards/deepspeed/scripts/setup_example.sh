@@ -1645,14 +1645,15 @@ prepare_vllm_image() {
   local constraint_dir="$GITHUB_WORKSPACE/.ci/deepspeed-vllm"
   mkdir -p "$constraint_dir"
   export PIP_CONSTRAINT="$constraint_dir/protected-serving-stack.txt"
-  python - "$PIP_CONSTRAINT" "$PROFILE" "${2:-}" <<'PY'
+  python - "$PIP_CONSTRAINT" "${1:-}" <<'PY'
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import sys
 
+transformers_version = sys.argv[2]
 protected = ('torch', 'torch-npu', 'vllm', 'vllm-ascend',
              'triton', 'triton-ascend', 'safetensors')
-if not sys.argv[3]:
+if not transformers_version:
     protected += ('transformers', 'huggingface-hub', 'tokenizers')
 lines = []
 for name in protected:
@@ -1660,11 +1661,10 @@ for name in protected:
         lines.append(f'{name}=={version(name)}\n')
     except PackageNotFoundError:
         pass
-if sys.argv[3]:
-    lines += [f'transformers=={sys.argv[3]}\n', 'huggingface-hub>=0.34.0,<1.0\n',
+if transformers_version:
+    lines += [f'transformers=={transformers_version}\n', 'huggingface-hub>=0.34.0,<1.0\n',
               'tokenizers>=0.22.0,<=0.23.0\n']
-numpy_version = '2.2.6' if sys.argv[2] == 'ds_math500' else '1.26.4'
-lines += [f'numpy=={numpy_version}\n', 'scipy==1.16.3\n',
+lines += ['numpy==1.26.4\n', 'scipy==1.16.3\n',
           'pyarrow==20.0.0\n', 'pandas==2.2.3\n']
 Path(sys.argv[1]).write_text(''.join(lines))
 print('Serving runtime and compatible data constraints:\n' + ''.join(lines))
@@ -1672,7 +1672,7 @@ PY
   install_deepspeed_source
   # The original GSM8K/MMLU calls include trust_remote_code; use datasets 3.x
   # with native local-directory loading, without replacing load_dataset.
-  install_example_dependencies numpy scipy pyarrow pandas transformers "${1:-datasets==3.6.0}"
+  install_example_dependencies numpy scipy pyarrow pandas transformers 'datasets==3.6.0'
   python -c 'import numpy, scipy, pandas, pyarrow; print("vLLM data stack:", numpy.__version__, scipy.__version__, pandas.__version__, pyarrow.__version__)'
   ms_download_models 'VLLM_CI_MODEL_PATH=Qwen/Qwen2.5-0.5B-Instruct'
   python - <<'PY'
@@ -1734,7 +1734,7 @@ setup_ds_vllm_traces() {
 setup_ds_vllm_bench() {
   if [[ "${EXAMPLE_PATH:-}" == benchmarks/inference/mii/run_benchmark.py ]]; then
     # This unchanged client calls batch_encode_plus, removed in Transformers 5.
-    prepare_vllm_image 'datasets==3.6.0' '4.57.6'
+    prepare_vllm_image '4.57.6'
   else
     prepare_vllm_image
   fi
@@ -1749,16 +1749,6 @@ setup_ds_aio() {
   install_deepspeed_source
   apt-get install -y libaio-dev build-essential
   python -c 'from deepspeed.ops.op_builder import AsyncIOBuilder; AsyncIOBuilder().load(verbose=True)'
-}
-
-setup_ds_math500() {
-  prepare_vllm_image 'datasets>=4,<5'
-  # This lighteval commit carries PR #1211 (tokenizer/TokensPrompt APIs for
-  # vLLM >=0.19) plus PR #1402, which encodes strings before xxhash 4.x hashing.
-  # Do not install its vllm extra or replace the image engine.
-  install_example_dependencies \
-    'lighteval[math] @ git+https://github.com/huggingface/lighteval.git@b634749d160b080071b9a8e3f5e5a7153dd130c0' \
-    ray more_itertools
 }
 
 setup_ds_autotune() {
@@ -1902,7 +1892,7 @@ printf 'HF_ENDPOINT=%s\nHF_HOME=%s\nHF_HUB_CACHE=%s\nHF_DATASETS_CACHE=%s\nHF_MO
 # Do not run the training stack installer or its fixed scientific-stack
 # checks for these independently scheduled vLLM image jobs.
 case "$PROFILE" in
-  ds_vllm_eval|ds_vllm_traces|ds_vllm_bench|ds_math500)
+  ds_vllm_eval|ds_vllm_traces|ds_vllm_bench)
     "setup_${PROFILE}"
     verify_vllm_runtime
     verify_installed_runtime

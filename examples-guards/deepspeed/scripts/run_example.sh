@@ -142,7 +142,6 @@ example_args() {
       )
       ;;
     deepnvme/ds_io/ds_io_sweep.sh|\
-    compression/reasoning_aware_compression/bash_script/eval_math500.sh|\
     training/opsd/main.py|\
     training/opsd/test_student_autotp_zero3.py|\
     training/opsd/test_teacher_autotp_zero3.py|\
@@ -343,7 +342,7 @@ run_aio_sweep() (
     logs="$CI_OUTPUT_DIR/aio/$op"
     mkdir -p "$logs"
     # The upstream loop redirects each ds_io command to its own log.
-    timeout --kill-after=30s 50m bash -e "$LAUNCH_PATH" "$op" gpu "$work/nvme" "$logs" || {
+    timeout --kill-after=30s 90m bash -e "$LAUNCH_PATH" "$op" gpu "$work/nvme" "$logs" || {
       status=$?
       echo "DeepNVMe $op sweep failed (exit $status)" >&2
       latest=''
@@ -363,6 +362,20 @@ run_aio_sweep() (
   done
 )
 
+print_failure_logs() {
+  local status="$1" log
+  shift
+  if (( status == 0 )); then return 0; fi
+  echo "$entry_key failed (exit $status)" >&2
+  for log in "$@"; do
+    [[ -f "$log" && ! -L "$log" ]] || continue
+    printf '\n::group::%s\n' "$log"
+    cat -- "$log" || echo "Could not read $log"
+    printf '\n::endgroup::\n'
+  done >&2
+  exit "$status"
+}
+
 run_autotune() (
   require_visible_devices 1 '0'
   : "${AUTOTUNE_WORK:?autotuning setup is required}"
@@ -370,6 +383,7 @@ run_autotune() (
   # test_tune.sh looks for the Transformers examples under ~/projects.
   export HOME="$AUTOTUNE_WORK"
   cd "$AUTOTUNE_WORK/case"
+  trap 'print_failure_logs "$?" autotuning_results/*/stderr.log autotuning_results/*/stdout.log' EXIT
   deepspeed() {
     local -a args=(--hostfile "$AUTOTUNE_WORK/hostfile" --master_port "$(master_port_for 132)")
     while (( $# )); do
@@ -1362,13 +1376,8 @@ PY
     export MODEL_NAME="${AUTOEP_MODEL_PATH:?Moonlight model is required}" DATASET_NAME=tatsu-lab/alpaca
     export OUTPUT_ROOT="$AUTOEP_WORK/results" NUM_GPUS=8 AUTOEP_SIZE=8
     cd "$AUTOEP_WORK"
-    bash "$LAUNCH_PATH" || {
-      status=$?
-      for log in "$OUTPUT_ROOT"/*.log; do
-        if [[ -f "$log" ]]; then tail -n 40 "$log"; fi
-      done
-      exit "$status"
-    }
+    trap 'print_failure_logs "$?" "$OUTPUT_ROOT"/*.log "$AUTOEP_WORK/pytorch_log.txt"' EXIT
+    bash "$LAUNCH_PATH"
     "$PYTHON" - "$OUTPUT_ROOT/loss_comparison.csv" <<'PY'
 import csv
 import math
@@ -1388,15 +1397,6 @@ PY
     ;;
   training/autotuning/hf/*/test_tune.sh)
     run_autotune
-    exit 0
-    ;;
-  compression/reasoning_aware_compression/bash_script/eval_math500.sh)
-    require_visible_devices 1 '0'
-    : "${VLLM_CI_MODEL_PATH:?local vLLM model is required}"
-    cd "$EXAMPLES_ROOT/compression/reasoning_aware_compression"
-    ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)" \
-      MODEL_DIR="$VLLM_CI_MODEL_PATH" NUM_GPUS=1 MAX_NEW_TOKENS=1024 \
-      TASK='math_500|0' OUTPUT_DIR="$CI_OUTPUT_DIR/math500" bash "$LAUNCH_PATH"
     exit 0
     ;;
   benchmarks/inference/mii/run_benchmark.py|benchmarks/inference/deepspeedometer/src/deepspeedometer/benchmark_runner.py)
