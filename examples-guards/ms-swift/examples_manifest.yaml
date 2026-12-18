@@ -9,8 +9,9 @@
 version: 1
 # A3 看护：每条 supported 都带 a3_runner / a3_image，引擎据此派生 run-example-a3 矩阵。
 # 卡数映射沿用其他项目惯例：a2-2 → fed-2，a2-4 → fed-4，a2-8 → fed-8。
-# npu_devices 清单里已有；镜像没有 a3 变体（setup 的 verify_image_stack 断言的
-# vllm-ascend 0.23.0 栈只有这一个镜像），A3 侧用同一个镜像。
+# npu_devices 清单里已有；镜像用 a3 变体（v0.23.0-a3，deepspeed 看护的 A3 行
+# 用同一个 tag）：v0.23.0 的 910B 镜像在 A3 上缺 910C 的算子配置，
+# torch.ones 这类算子直接报 aclnnInplaceOne failed / error code 561103。
 scan:
   root: examples/ascend
   include_extensions: ['.sh']
@@ -24,7 +25,7 @@ supported:
     npu_devices: '0,1'
     image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
-    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
+    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0-a3
     timeout_minutes: 240
   # LoRA SFT of Qwen3-32B with accelerate FSDP and packing on 8 cards. The data is
   # small, so the run is about 2 optimizer steps and most of the time is loading.
@@ -37,7 +38,7 @@ supported:
     npu_devices: '0,1,2,3,4,5,6,7'
     image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
-    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
+    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0-a3
     timeout_minutes: 240
   # Batch inference of Qwen3-8B on vLLM-Ascend: data parallel 2 times tensor parallel 2,
   # 2000 prompts of up to 2048 new tokens. Estimated 20 to 40 minutes.
@@ -47,7 +48,7 @@ supported:
     npu_devices: '0,1,2,3'
     image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
+    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0-a3
     timeout_minutes: 240
   # Megatron-SWIFT full-parameter SFT of Qwen3-4B on 4 cards: TP 2, PP 2, packing,
   # 5 epochs of the full alpaca dataset, about 2,200 iterations. Estimated 2.5 to
@@ -58,7 +59,7 @@ supported:
     npu_devices: '0,1,2,3'
     image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0
+    a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0-a3
     timeout_minutes: 600
 
 # unsupported 每个条目上方都写明了不支持的原因，依据是 v4.6.0 示例脚本本身。
