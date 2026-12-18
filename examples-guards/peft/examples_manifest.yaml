@@ -1,4 +1,8 @@
 version: 1
+# A3 看护：每条 supported 都带 a3_runner / a3_image，引擎据此派生 run-example-a3 矩阵。
+# 卡数映射沿用其他项目惯例：a2-1 / a2-2 → fed-2，a2-8 → fed-8。
+# npu_devices 把可见卡数钉死：A3 的 fed-2 runner 往容器里放 2 张卡，a2-1 只有 1 张。
+# A3 的网络差异见 setup_example.sh。
 scan:
   root: examples
   include_extensions: ['.sh', '.py']  
@@ -25,6 +29,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     timeout_minutes: 120
 
   # MonteCLoRA 序列分类：原判 evaluate.load("glue","mrpc") import 时挂
@@ -42,6 +49,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --target_modules q_proj k_proj v_proj o_proj
@@ -65,6 +75,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}   # HfArgumentParser 必填：注入 0.5B
       - --loss_type nll   # 同 miss：mica_finetuning.py:52 同样 device_map="auto" 触发 accelerate add_hook_to_module；chunked_nll patch 在 functools.partial 上 inspect.signature(__func__) 崩
@@ -89,6 +102,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --loss_type nll
@@ -114,6 +130,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --loss_type nll   # device_map="auto" 触发 functools.partial forward，trl 1.12 chunked_nll 崩（同 miss/mica）
@@ -131,6 +150,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}   # 默认 Qwen/Qwen3-8B（fp32 32GB 必 OOM）：换 0.5B
       - --output_dir ${CI_OUTPUT_DIR}
@@ -148,6 +170,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -173,6 +198,9 @@ supported:
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -216,6 +244,9 @@ supported:
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -253,6 +284,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --bits bf16
@@ -291,6 +325,9 @@ supported:
     profile: peft_fp4
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     timeout_minutes: 30
 
   # SD dreambooth + OFT：同上配方，10 steps exit 0（loss 0.00172）
@@ -298,6 +335,9 @@ supported:
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -318,6 +358,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -342,6 +385,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_alpaca_train_test
@@ -364,6 +410,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -386,6 +435,9 @@ supported:
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -413,6 +465,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${ROBERTA_BASE_PATH}   # 默认 roberta-base：seed 已种，显式注入本地路径
       - --num_epochs 1
@@ -425,6 +480,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     timeout_minutes: 30
 
   # MiSS：Qwen2.5-0.5B + imdb 1%
@@ -434,6 +492,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}
       - --loss_type nll
@@ -453,6 +514,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-8
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3,4,5,6,7'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}   # 默认 mistralai/Mistral-7B-v0.1：换 0.5B
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -487,6 +551,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}   # 默认 gated Meta-Llama-3-8B：换 0.5B
       - --dataset_name_or_path ${TARGET_ROOT}/fixtures/ci_query_response_8.jsonl   # 默认 meta-math/MetaMathQA-40K：换 fixture
@@ -512,6 +579,9 @@ supported:
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -532,6 +602,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --model_name_or_path ${BERT_BASE_UNCASED_PATH}   # argparse 必填：setup 预下，避开 hf-mirror xet
       - --output_dir ${CI_OUTPUT_DIR}   # argparse 断言必填（脚本硬校验）
@@ -544,6 +617,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model_name_or_path ${SFT_MODEL_PATH}   # HfArgumentParser 必填：注入 setup 预下载的 0.5B
       - --dataset_field text label   # upstream bug：ScriptArguments(SFTConfig) dataclass 默认 None，但 miss_finetuning.py:89 直接 dataset_field[0]/[1] 取下标，CUDA 也一样 TypeError（纯 Python 逻辑与硬件无关）。text=imdb 评论, label=0/1 情感
@@ -557,6 +633,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     timeout_minutes: 30
 
   # 序列分类（非 LoRA 方法）：bert-base + GLUE
@@ -578,6 +657,9 @@ supported:
     profile: peft_dreambooth
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --pretrained_model_name_or_path ${SD_MODEL_PATH}
       - --instance_data_dir ${TARGET_ROOT}/fixtures/ci_dummy_image
@@ -605,6 +687,9 @@ supported:
     profile: peft_ds
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -635,6 +720,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_alpaca_10   # 默认 yahma/alpaca-cleaned 52k：换 fixture
@@ -661,6 +749,9 @@ supported:
     profile: peft_ds
     runner: linux-aarch64-a2-8
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3,4,5,6,7'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -697,6 +788,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     timeout_minutes: 30
 
   # FP4（bnb 4-bit NF4 QLoRA）：零 CLI 模块级脚本，硬编码 facebook/opt-350m
@@ -716,6 +810,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -742,6 +839,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_alpaca_10
@@ -774,6 +874,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}   # 脚本默认 Mistral-7B：换 setup 预下载的 0.5B（CI 规模 + 避 HF 下载）
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl   # 默认拉 HF hub：换仓内 8 行 fixture
@@ -806,6 +909,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_alpaca_10
@@ -826,6 +932,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_alpaca_10
@@ -860,6 +969,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}   # 默认 meta-llama/Llama-3.2-1B（gated + 大）：换 0.5B
       - --data_path ${TARGET_ROOT}/fixtures/ci_supertuning_8.jsonl   # 默认 timdettmers/openassistant-guanaco：该仓文件已转 xet 存储，hf-mirror 的 resolve 对 xet 文件 302 直指 cas-bridge.xethub.hf.co（runner 不可达，HF_HUB_DISABLE_XET 也救不了 plain 路径；ModelScope 无此数据集）。换 8 行真实样本 fixture（{"text": "### Human:...### Assistant:..."} 同上游 schema），run_example.sh 的 load_dataset 垫片会映射 train/test 双 split
@@ -875,6 +987,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}   # 默认 facebook/opt-125m：换 setup 预下载的 0.5B
       - --corda_mode False   # 默认 True：走 preprocess.py SVD 产物，NPU 上没 preprocess 跑不通
@@ -903,6 +1018,9 @@ supported:
     profile: peft_29
     runner: linux-aarch64-a2-8
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3,4,5,6,7'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}   # 默认 gated meta-llama/Llama-2-70b-hf：换 seed 的 0.5B
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl   # 默认 smangrul/ultrachat-10k-chatml：换仓内 fixture（messages 字段，chatml 模板兼容）
@@ -933,6 +1051,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -954,6 +1075,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -981,6 +1105,9 @@ supported:
     profile: peft_29
     runner: linux-aarch64-a2-2
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1'
     overlay_args:
       - --model_name_or_path ${SFT_MODEL_PATH}
       - --dataset_name ${TARGET_ROOT}/fixtures/ci_sft_8.jsonl
@@ -1016,6 +1143,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --model_id ${SFT_MODEL_PATH}
       - --num_runs 3
@@ -1037,6 +1167,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
@@ -1058,6 +1191,9 @@ supported:
     profile: peft
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --base_model ${SFT_MODEL_PATH}
       - --data_path ${TARGET_ROOT}/fixtures/ci_text_8_hf
