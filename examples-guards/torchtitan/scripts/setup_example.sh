@@ -156,6 +156,13 @@ setup_torchtitan() {
     REQUIREMENTS_FILE="$GITHUB_WORKSPACE/torchtitan-requirements.txt"
     grep -v '^attn-gym' "$TARGET_ROOT/requirements.txt" > "$REQUIREMENTS_FILE"
     python -m pip install -r "$REQUIREMENTS_FILE"
+    # tokenizers 1.0 dropped Tokenizer.token_to_id, which torchtitan's
+    # tokenizer component still calls (components/tokenizer.py:318), and the
+    # upstream requirement only says ">= 0.15.0" -- so pip resolves to 1.0.0
+    # and every recipe dies with "AttributeError: 'tokenizers.Tokenizer'
+    # object has no attribute 'token_to_id'".  0.23.3 is the newest build
+    # that still has the method.
+    python -m pip install "tokenizers<1.0"
     python -m pip install --no-deps -e "$TARGET_ROOT"
 
     # Tokenizer assets for the size-tier recipes (qwen3_0_6b): those configs
