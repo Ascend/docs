@@ -16,22 +16,9 @@ pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
-# pip 源按顺序探测，取第一个有响应的：
-#   1) 集群内 pip 缓存（deepspeed 看护在 A3 池子上就是走它，实测 8 MB/s）
-#   2) 华为云镜像（tensordict 看护在 A3 池子上用它）
-#   3) 阿里云 / 清华公网镜像
-# 公网出口在两个池子上都只有 ~250 kB/s（2026-12-17 实测：torch 104MB 下
-# 7.5 分钟），setup 光装栈就吃掉大半 timeout；集群内缓存能把这步压到
-# 1 分钟内。探不到就顺延下一个；一个都探不到时退回公网镜像并告警
-# （让 pip 自己报更具体的错，别在探测这一步就退出）。
-select_pip_index() {
-  local candidate
-  for candidate in \
-      "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
-      "https://repo.huaweicloud.com/repository/pypi/simple" \
-      "${ALIYUN_PIP_INDEX}" \
-      "https://pypi.tuna.tsinghua.edu.cn/simple"; do
-    if python - "$candidate" <<'PY'
+# 探测 URL 是否有响应；TLS 信任问题算可达（那是本机证书问题，不是网络问题）。
+url_reachable() {
+  python - "$1" <<'PY'
 import ssl
 import sys
 import urllib.error
@@ -39,23 +26,29 @@ import urllib.request
 
 url = sys.argv[1]
 try:
-    with urllib.request.urlopen(url, timeout=5) as resp:
+    with urllib.request.urlopen(url, timeout=8) as resp:
         sys.exit(0 if resp.status < 500 else 1)
 except urllib.error.HTTPError as exc:
-    # Any HTTP status means the index answered; 5xx means it is broken.
     sys.exit(0 if exc.code < 500 else 1)
 except ssl.SSLError:
-    # TLS trust issue, not a connectivity issue: the host is reachable.
     sys.exit(0)
 except urllib.error.URLError as exc:
-    if isinstance(exc.reason, ssl.SSLError):
-        sys.exit(0)
-    # DNS failure / connection refused / timeout.
-    sys.exit(1)
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
 except Exception:
     sys.exit(1)
 PY
-    then
+}
+
+# pip 源按顺序探测：集群内缓存（8 MB/s）→ 华为云 → 阿里云 → 清华。
+# 公网出口只有 ~250 kB/s，装 torch 就要 7.5 分钟，setup 装栈就吃掉大半 timeout。
+select_pip_index() {
+  local candidate
+  for candidate in \
+      "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
+      "https://repo.huaweicloud.com/repository/pypi/simple" \
+      "${ALIYUN_PIP_INDEX}" \
+      "https://pypi.tuna.tsinghua.edu.cn/simple"; do
+    if url_reachable "$candidate"; then
       export PIP_INDEX_URL="$candidate"
       case "$candidate" in
         http://cache-service.*)
@@ -70,58 +63,25 @@ PY
     fi
     echo "pip index candidate unreachable, skipping: $candidate" >&2
   done
-  echo "no pip index candidate answered, falling back to ${ALIYUN_PIP_INDEX}" >&2
   export PIP_INDEX_URL="${ALIYUN_PIP_INDEX}"
   unset PIP_TRUSTED_HOST
-  echo "pip index: $PIP_INDEX_URL"
+  echo "pip index: $PIP_INDEX_URL (fallback)"
 }
 
-# huggingface.co 只有 A2 池子能直连；A3 池子返回 503 Service Unavailable
-# （2026-12-17 A3 腿实测：validate_nlp_assets 挂在
-# "We couldn't connect to 'https://huggingface.co'"），改走国内镜像
-# hf-mirror.com（slime / deepspeed 看护在 A3 上就是这么干的）。写进
-# GITHUB_ENV，让 run 阶段继承——example 自己也会在运行时拉模型/数据集。
+# A3 池子连不上 huggingface.co（503），改走 hf-mirror.com；镜像不提供 Xet 分片。
+# 写进 GITHUB_ENV，让 run 阶段继承——example 自己也会在运行时拉模型/数据集。
 select_hf_endpoint() {
   local endpoint=https://huggingface.co
-  if ! hf_endpoint_reachable "$endpoint"; then
+  if ! url_reachable "$endpoint/api/models/bert-base-cased"; then
     endpoint=https://hf-mirror.com
-    if ! hf_endpoint_reachable "$endpoint"; then
-      echo "neither huggingface.co nor hf-mirror.com answered; keeping $endpoint" >&2
-    fi
   fi
   export HF_ENDPOINT="$endpoint"
   echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
-  # The mirror does not serve Xet chunks; huggingface.co does (the engine
-  # keeps Xet on so xet-backed repos download in parallel).
   if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
     export HF_HUB_DISABLE_XET=1
     echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
   fi
   echo "hugging face endpoint: $HF_ENDPOINT"
-}
-
-hf_endpoint_reachable() {
-  python - "$1" <<'PY'
-import ssl
-import sys
-import urllib.error
-import urllib.request
-
-url = sys.argv[1].rstrip('/') + '/api/models/bert-base-cased'
-try:
-    with urllib.request.urlopen(url, timeout=10) as resp:
-        sys.exit(0 if resp.status < 500 else 1)
-except urllib.error.HTTPError as exc:
-    sys.exit(0 if exc.code < 500 else 1)
-except ssl.SSLError:
-    sys.exit(0)
-except urllib.error.URLError as exc:
-    if isinstance(exc.reason, ssl.SSLError):
-        sys.exit(0)
-    sys.exit(1)
-except Exception:
-    sys.exit(1)
-PY
 }
 
 ensure_torch_stack() {
@@ -143,10 +103,7 @@ raise SystemExit(
   pip_ascend torch==2.9.0 torch_npu==2.9.0.post2
 }
 
-# 写出 HF 下载重试助手。A3 池子只能走 hf-mirror.com，而镜像对匿名 'api'
-# 限流（429 Too Many Requests: you have reached your 'api' rate limit），
-# 偶发还会卡在下载上（2026-12-17 A3 腿实测：cross_validation [a3] 撞 429，
-# cv_example [a3] 挂在 timm 权重下载上直到 job 超时）。重试几次比直接失败稳。
+# 写出 HF 下载重试助手：镜像对匿名 'api' 限流（429），偶发还会卡住。
 write_hf_retry_helper() {
   cat > "${GITHUB_WORKSPACE}/hf_retry.py" <<'PY'
 """Retry helper for Hugging Face downloads (the mirror rate-limits)."""
@@ -168,18 +125,14 @@ def retry(fn, attempts=6, base_sleep=20, what="download"):
             time.sleep(wait)
     raise SystemExit(f"{what}: giving up after {attempts} attempts: {last!r}")
 PY
+  export PYTHONPATH="${GITHUB_WORKSPACE}${PYTHONPATH:+:$PYTHONPATH}"
 }
 
-# Smoke-validate the planted NLP assets by actually loading them (all
-# cache hits, no network): bert-base-cased via the bare hardcoded id,
-# then MRPC through datasets. This is the pre-2026-09-16 behavior,
-# now backed by the ModelScope plant instead of hf-mirror downloads.
+# Smoke-validate the planted NLP assets: bert-base-cased + MRPC.
 validate_nlp_assets() {
   python - <<'PY'
 import os
-import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
-sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
 from hf_retry import retry
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 tok = retry(lambda: AutoTokenizer.from_pretrained("bert-base-cased"),
@@ -194,13 +147,11 @@ print("mrpc splits:", {k: len(v) for k, v in ds.items()})
 PY
 }
 
-# Smoke-validate the SmolLM + wikitext plants (cache hits only).
+# Smoke-validate the SmolLM + wikitext plants.
 validate_ar_assets() {
   python - <<'PY'
 import os
-import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
-sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
 from hf_retry import retry
 from transformers import AutoModelForCausalLM, AutoTokenizer
 retry(lambda: AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-360M"),
@@ -214,18 +165,10 @@ print("smollm OK, wikitext-2 splits:", {k: len(v) for k, v in ds.items()})
 PY
 }
 
-# Smoke-validate the planted inference models: resolve the snapshot via
-# refs/main and check the weight files exist. A full from_pretrained
-# here would just duplicate what the example does.
-# NOTE: deliberately NOT snapshot_download(local_files_only=True) on the
-# planted-cache path — huggingface_hub 1.x caches the full HF repo listing
-# (trees/<sha>.json, written by any earlier networked call) and then
-# *requires* every listed file to exist, including .gitattributes — which
-# ModelScope snapshots never contain (verified). The plant's contract is
-# "from_pretrained finds its files", so when the plant is present we only
-# per-file check. When the plant is absent (cold runner), fall back to a
-# straight huggingface.co snapshot_download — runners can reach HF
-# directly now, and a real HF snapshot contains the full listing.
+# Smoke-validate the planted inference models: refs/main 在就查权重文件，
+# 缺了就重下缺的文件（503 打断的下载会留下"refs/main 在、权重没下全"的残骸）。
+# 不用 snapshot_download(local_files_only=True)：它会要求 listing 里的每个
+# 文件都在，ModelScope 快照没有 .gitattributes，一查就炸。
 validate_infer_assets() {
   # $1 = infer group name
   python - "$1" <<'PY'
@@ -269,14 +212,11 @@ def missing_files(snap):
 snap = snapshot_dir()
 missing = missing_files(snap)
 if missing:
-    # refs/main 在、权重不在 = 上次下载被 503/超时打断留下的残骸（A3 池子上
-    # huggingface.co 返回 503，第一轮跑完就留下这种状态；下一轮 validate
-    # 会看到 refs/main 却找不到权重）。重下缺的文件即可，不整仓重下：
-    # allow_patterns 顺带捞上配置文件，跳过 .bin/.ckpt 重复格式。
+    # 重下缺的文件即可，不整仓重下：allow_patterns 顺带捞上配置文件，
+    # 跳过 .bin/.ckpt 重复格式。
     print(f"{repo}: snapshot incomplete ({missing}), downloading the missing files",
           flush=True)
     from huggingface_hub import snapshot_download
-    sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
     from hf_retry import retry
     retry(lambda: snapshot_download(
         repo, allow_patterns=list(must_have) + ["*.json", "*.txt", "*.model"]),
@@ -324,9 +264,7 @@ prepare_pets_data() {
   mkdir -p "$dst"
   python - <<PY
 import os
-import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
-sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
 from hf_retry import retry
 from datasets import load_dataset
 DST = "$dst"
@@ -346,17 +284,12 @@ PY
   echo "pets dataset ready: $(ls "$dst" | wc -l) files"
 }
 
-# Pre-stage the timm ResNet50d weights that cv_example.py loads
-# (create_model("resnet50d", pretrained=True)). A2 hits the seeded cache; A3
-# has to pull them from the mirror, and a stalled transfer there used to hang
-# the whole example until the job timeout (2026-12-17 A3 腿实测). Staging
-# them here (with retries) turns the example's own fetch into a cache hit.
+# Pre-stage the timm ResNet50d weights cv_example.py loads: a stalled
+# transfer from the mirror used to hang the example until the job timeout.
 stage_timm_weights() {
   python - <<'PY'
 import os
-import sys
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
-sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
 from hf_retry import retry
 from timm import create_model
 
@@ -507,13 +440,9 @@ supported_profiles() {
     | paste -sd' ' -
 }
 
-# A3 池子的 ~/.cache 是跨 job 共享的卷：并发 job 同时 build 同一个 dataset
-# 时，datasets 的 builder 临时目录（<hash>.incomplete）会被另一个 job 删掉，
-# 报 FileNotFoundError: .../nyu-mll___glue/mrpc/0.0.0/<sha>.incomplete/
-# dataset_info.json（2026-12-17 A3 腿实测：nlp_example [a3] 通过、
-# complete_nlp_example [a3] 失败，两个 job 只差 9 秒）。A3 侧改用 per-job
-# 的 datasets 缓存目录；A2 侧的 MRPC / wikitext / oxford-iiit-pet 在共享卷
-# 里有预置缓存（plant），换成 per-job 会丢掉预置、白白重下一遍。
+# A3 的 ~/.cache 是跨 job 共享的卷：并发 job build 同一个 dataset 时，
+# datasets 的 builder 临时目录（<hash>.incomplete）会被另一个 job 删掉。
+# A3 侧改用 per-job 的 datasets 缓存目录；A2 侧不动（有预置缓存）。
 select_datasets_cache() {
   if [[ "${RUNNER_NAME:-}" != *a3* ]]; then
     return

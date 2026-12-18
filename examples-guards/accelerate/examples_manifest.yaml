@@ -1,28 +1,8 @@
 version: 1
-# A3 看护：每条 supported 条目都带 a3_runner / a3_image，引擎据此派生
-# 第二套矩阵（run-example-a3 job）。accelerate 的 example 只走
-# accelerate/transformers 的设备无关路径，A3 沿用与 A2 相同的用例集合、
-# overlay 参数和 launcher；卡数沿用其他项目的映射惯例：
-#   a2-1 / a2-2 → linux-aarch64-a3-800i-ascend-docs-fed-2
-#   a2-4        → linux-aarch64-a3-800i-ascend-docs-fed-4
-#   a2-8        → linux-aarch64-a3-800i-ascend-docs-fed-8
-# npu_devices 把可见卡数钉死（A2 与 A3 一致）：A3 的 fed-2 runner 往
-# 容器里放 2 张卡（npu-smi: phy 5/6，Ascend910，64G HBM），a2-1 只有 1 张；
-# 不钉的话同一条用例在两个池子里看到的拓扑不同（launcher 的 nproc 也跟
-# 着变）。钉法与 deepspeed 看护一致：取前 N 张。
-# A3 侧的其它前提与 accelerate quick-start 的 A3 腿一致（同一台 runner、
-# 同一套 torch 2.9.0+cpu / torch_npu 2.9.0.post2 栈、accelerate 源码安装
-# 、accelerate launch --num_processes 2 + gather_for_metrics + 跨卡
-# device_map 均已在 A3 上跑通）。example 本身不碰 CUDA，走的是 accelerate
-# /transformers 的设备无关路径，所以 A3 直接复用 A2 的用例集合。
-# A3 池子的网络与 A2 不同（2026-12-17 第一轮 A3 矩阵实测）：
-#   - huggingface.co 返回 503 Service Unavailable，A2 池子的资产预置缓存
-#     也不在 A3 上 → setup 的资产校验挂在 "We couldn't connect to
-#     'https://huggingface.co'"；setup_example.sh 探不通时切 hf-mirror.com
-#     （并关掉 Xet，镜像不提供 Xet 分片）。
-#   - 公网 pip 出口只有 ~250 kB/s（torch 104MB 下 7.5 分钟），setup 光装栈
-#     就吃掉大半 timeout；setup_example.sh 改成逐个探测 pip 源（集群内缓存
-#     → 华为云镜像 → 阿里云 → 清华），集群内缓存实测 8 MB/s。
+# A3 看护：每条 supported 都带 a3_runner / a3_image，引擎据此派生 run-example-a3 矩阵。
+# 卡数映射沿用其他项目惯例：a2-1 / a2-2 → fed-2，a2-4 → fed-4，a2-8 → fed-8。
+# npu_devices 把可见卡数钉死：A3 的 fed-2 runner 往容器里放 2 张卡，a2-1 只有 1 张。
+# example 不碰 CUDA，A3 直接复用 A2 的用例集合；A3 的网络差异见 setup_example.sh。
 scan:
   root: examples
   include_extensions: ['.sh', '.py']
@@ -62,9 +42,7 @@ supported:
       # argparse required=True，不传直接 argparse 报错。cv_example.py 用
       # os.listdir(data_dir) + ".jpg" 过滤，data_dir 必须直接含 .jpg；
       - --data_dir ${TARGET_ROOT}/fixtures/pets/images
-    # timeout 放到 60 分钟：A3 侧冷缓存要走 hf-mirror 下 timm resnet50d
-    # 权重 + oxford-iiit-pet，镜像限流时重试要时间（2026-12-17 实测卡在
-    # 权重下载上直到 job 超时）。
+    # timeout 放到 60 分钟：A3 侧冷缓存要走 hf-mirror 下 timm 权重 + pets 数据集，镜像限流重试要时间。
     timeout_minutes: 60
 
   - path: examples/complete_cv_example.py
@@ -220,9 +198,7 @@ supported:
 
   # phi-2 无 CLI 参数，prompts 硬编；fp16 ≈5.4G。模型从 ModelScope
   # （microsoft/phi-2 同名镜像）plant 到 HF cache，冷缓存下载计入 timeout。
-  # timeout 放到 150 分钟：A2 侧有 plant（几分钟跑完），A3 侧没有预置缓存，
-  # 只能走 hf-mirror.com 下 5.5G 权重，实测 ~1.6 MB/s ≈ 57 分钟，
-  # 60 分钟的额度会正好卡在下载中途被 cancel（2026-12-17 实测）。
+  # timeout 放到 150 分钟：A3 侧冷缓存要走 hf-mirror 下 5.5G 权重（~1.6 MB/s ≈ 57 分钟），60 分钟会卡在下载中途。
   - path: examples/inference/distributed/phi2.py
     profile: accelerate-infer-phi2
     runner: linux-aarch64-a2-1
@@ -262,8 +238,7 @@ supported:
 
   # LLaVA-NeXT-Video-7B-hf fp16 ≈14G（ModelScope 同名镜像 plant，冷缓存
   # 下载计入 timeout）+ malterei swift 视频数据集
-  # timeout 放到 240 分钟：A3 侧冷缓存要走 hf-mirror 下 14G 权重，按实测
-  # ~1.6 MB/s 约 2.4 小时，120 分钟不够（2026-12-17 实测卡在下载中途）。
+  # timeout 放到 240 分钟：A3 侧冷缓存要走 hf-mirror 下 14G 权重（~1.6 MB/s ≈ 2.4 小时）。
   - path: examples/inference/distributed/llava_next_video.py
     profile: accelerate-infer-llava
     runner: linux-aarch64-a2-1

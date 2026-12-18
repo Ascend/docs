@@ -92,10 +92,7 @@ fi
 #     materialized in the CI working copy because num_processes follows
 #     the visible NPU count (a2-1/a2-2 both use this entry).
 # The visible NPU count is the same on every pool: the manifest pins
-# ASCEND_RT_VISIBLE_DEVICES per entry (npu_devices), so the A3 runner
-# (which hands two cards to the container) sees exactly the topology the
-# A2 row had - one card for the single-process entries, two for the
-# multi-card ones.
+# ASCEND_RT_VISIBLE_DEVICES per entry (npu_devices).
 count_npus() {
   "$PYTHON" -c "import torch, torch_npu; print(torch.npu.device_count())"
 }
