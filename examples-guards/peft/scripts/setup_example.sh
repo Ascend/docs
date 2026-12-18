@@ -27,19 +27,34 @@ pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
+# 探测 URL 是否有响应；TLS 信任问题算可达（那是本机证书问题，不是网络问题）。
+url_reachable() {
+  python - "$1" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
 select_pip_index() {
   # Runners live in mainland China: prefer the cluster pip cache, fall
   # back to the Aliyun mirror. The ascend index stays available via
   # PIP_EXTRA_INDEX_URL (set by the engine) for torch_npu wheels.
-  if python -c "
-import os
-import urllib.error
-import urllib.request
-try:
-    urllib.request.urlopen(os.environ['CLUSTER_PIP_INDEX'], timeout=3)
-except urllib.error.HTTPError:
-    pass
-" 2>/dev/null; then
+  if url_reachable "$CLUSTER_PIP_INDEX"; then
     export PIP_INDEX_URL="$CLUSTER_PIP_INDEX"
     export PIP_TRUSTED_HOST="$CLUSTER_PIP_HOST"
   else
@@ -47,6 +62,35 @@ except urllib.error.HTTPError:
     unset PIP_TRUSTED_HOST
   fi
   echo "pip index: $PIP_INDEX_URL"
+}
+
+# A3 池子连不上 huggingface.co（503），改走 hf-mirror.com；镜像不提供 Xet 分片。
+# 写进 GITHUB_ENV，让 run 阶段继承——example 自己也会在运行时拉模型/数据集。
+select_hf_endpoint() {
+  local endpoint=https://huggingface.co
+  if ! url_reachable "$endpoint/api/models/bert-base-uncased"; then
+    endpoint=https://hf-mirror.com
+  fi
+  export HF_ENDPOINT="$endpoint"
+  echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
+  if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
+    export HF_HUB_DISABLE_XET=1
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
+  fi
+  echo "hugging face endpoint: $HF_ENDPOINT"
+}
+
+# A3 的 ~/.cache 是跨 job 共享的卷：并发 job build 同一个 dataset 时，
+# datasets 的 builder 临时目录（<hash>.incomplete）会被另一个 job 删掉。
+# A3 侧改用 per-job 的 datasets 缓存目录；A2 侧不动（有预置缓存）。
+select_datasets_cache() {
+  if [[ "${RUNNER_NAME:-}" != *a3* ]]; then
+    return
+  fi
+  export HF_DATASETS_CACHE="${GITHUB_WORKSPACE}/.hf-datasets"
+  mkdir -p "$HF_DATASETS_CACHE"
+  echo "HF_DATASETS_CACHE=$HF_DATASETS_CACHE" >> "$GITHUB_ENV"
+  echo "datasets cache (per-job): $HF_DATASETS_CACHE"
 }
 
 torch_stack_for_profile() {
@@ -315,6 +359,8 @@ export PIP_CONSTRAINT="$(cd "$HERE/.." && pwd)/constraints-npu.txt"
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 select_pip_index
+select_hf_endpoint
+select_datasets_cache
 python -m pip install -U pip setuptools wheel
 ensure_torch_stack
 prepare_fixtures
