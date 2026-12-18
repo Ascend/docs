@@ -82,7 +82,7 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
 # Versions pinned to the stack this project is verified against:
 #   CANN 9.2.0 (container image) / torch 2.15.0 / torch_npu 2.15.0.dev20261116
-#   triton-ascend 3.6.0+dev20261112 (Ascend fork of the triton 3.6 baseline)
+#   triton-ascend 3.6.0+dev20261117 (Ascend fork of the triton 3.6 baseline)
 #
 # torch_npu and triton-ascend come from Ascend's *nightly* channel: torchtitan
 # v0.4.0 needs torch >= 2.15 (torch.distributed.pipelining's
@@ -90,9 +90,15 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 # MixedPrecisionPolicy(param_dtype_override_fn=...)), and the latest published
 # torch_npu is 2.14.0, which pins torch==2.14.0.*.  The nightly channel is
 # the only source of a torch_npu that matches torch 2.15.
+#
+# The nightly channel rotates its builds: the triton-ascend build pinned
+# here (dev20261112) was taken down on 2026-12-18, and the install then
+# failed on every pool with "Could not find a version that satisfies the
+# requirement triton-ascend==3.6.0+dev20261112".  dev20261117 is the
+# oldest build still published (one day after the pinned torch_npu build).
 TORCH_VERSION="2.15.0"
 TORCH_NPU_VERSION="2.15.0.dev20261116"
-TRITON_ASCEND_VERSION="3.6.0+dev20261112"
+TRITON_ASCEND_VERSION="3.6.0+dev20261117"
 MODELSCOPE_VERSION="1.40.2"
 
 # aliyun hosts the aarch64 torch CPU wheels under pytorch-wheels/cpu.
