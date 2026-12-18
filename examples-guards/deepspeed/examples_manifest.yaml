@@ -55,7 +55,7 @@ scan:
     - compression/reasoning_aware_compression/bash_script/collect_traces_zero_inference.sh
     - compression/reasoning_aware_compression/bash_script/run_calibration_ablation.sh
     - compression/reasoning_aware_compression/bash_script/run_rac_qwen1_5b.sh
-    # 读写子脚本由 ds_io_sweep.sh 统一调度；文件和检查点示例限定 CPU、CUDA 或 GDS。
+    # 读写脚本是 ds_io_sweep.sh 的启动包装，文件和检查点示例限定 CPU、CUDA 或 GDS。
     - deepnvme/ds_io/ds_io_read_sweep.sh
     - deepnvme/ds_io/ds_io_write_sweep.sh
     - deepnvme/file_access
@@ -294,7 +294,7 @@ supported:
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     timeout_minutes: 120
-  # 验证 SuperOffload 的 ZeRO 参数及优化器卸载。
+  # 使用 ZeRO-Offload 模式验证参数和优化器的 CPU 卸载。
   - path: training/DeepSpeed-SuperOffload/finetune_zero3.py
     profile: ds_superoffload
     runner: linux-aarch64-a2-2
@@ -486,14 +486,14 @@ supported:
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
     a3_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0-a3
     timeout_minutes: 120
-  # 测试 DeepNVMe 的异步设备读写。
+  # 遍历 DeepNVMe 的并发度、提交方式与块大小，测试异步设备读写。
   - path: deepnvme/ds_io/ds_io_sweep.sh
     profile: ds_aio
-    runner: linux-aarch64-a2-1
+    runner: linux-aarch64-a2-8
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    timeout_minutes: 90
+    timeout_minutes: 120
   # 运行 MATH-500 数学推理评测。
   - path: compression/reasoning_aware_compression/bash_script/eval_math500.sh
     profile: ds_math500
@@ -607,13 +607,6 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     timeout_minutes: 120
 
-  # 测量 HybridEngine 采样生成的耗时和显存占用。
-  - path: benchmarks/opsd/benchmark_hybrid_engine_rollout.py
-    profile: ds_hybrid_rollout
-    runner: linux-aarch64-a2-1
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    timeout_minutes: 90
-
-unsupported: []
+unsupported:
+  # HybridEngine 推理在 A2 上缺少 Linear 算子实现，A3 上融合注意力输入设备不一致。
+  - benchmarks/opsd/benchmark_hybrid_engine_rollout.py

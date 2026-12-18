@@ -141,6 +141,8 @@ example_args() {
         --output_dir "${CI_OUTPUT_DIR}/zenflow-finetune-checkpoint"
       )
       ;;
+    deepnvme/ds_io/ds_io_sweep.sh|\
+    compression/reasoning_aware_compression/bash_script/eval_math500.sh|\
     training/opsd/main.py|\
     training/opsd/test_student_autotp_zero3.py|\
     training/opsd/test_teacher_autotp_zero3.py|\
@@ -219,29 +221,8 @@ example_args() {
         --result_dir "${CI_OUTPUT_DIR}/benchmark"
       )
       ;;
-    deepnvme/ds_io/ds_io_sweep.sh)
-      EXTRA_ARGS=(
-        --io_size 1M --gpu --use_accelerator_pin_memory --io_parallel 1 --block_size 1M
-        --queue_depth 4 --loops 2 --warmup_loops 0
-      )
-      ;;
-    compression/reasoning_aware_compression/bash_script/eval_math500.sh)
-      EXTRA_ARGS=(
-        --max-samples 8 --dataset-loading-processes 1 --output-dir "${CI_OUTPUT_DIR}/math500"
-        --save-details
-      )
-      ;;
-    training/autotuning/hf/bert-base/test_tune.sh|\
-    training/autotuning/hf/deberta/test_tune.sh|\
-    training/autotuning/hf/distilbert/test_tune.sh|\
-    training/autotuning/hf/bert-large/test_tune.sh)
-      EXTRA_ARGS=(--max_seq_length 32)
-      ;;
-    training/autotuning/hf/gpt2/test_tune.sh|\
-    training/autotuning/hf/gpt2-medium/test_tune.sh|\
-    training/autotuning/hf/gpt2-large/test_tune.sh|\
-    training/autotuning/hf/gpt2-xl/test_tune.sh)
-      EXTRA_ARGS=(--block_size 32)
+    training/autotuning/hf/*/test_tune.sh)
+      EXTRA_ARGS=(tune)
       ;;
     training/HelloDeepSpeed/train_bert.py)
       EXTRA_ARGS=(
@@ -264,13 +245,6 @@ example_args() {
       )
       ;;
 
-    benchmarks/opsd/benchmark_hybrid_engine_rollout.py)
-      EXTRA_ARGS=(
-        --model "$OPT_125M_PATH" --dtype bf16 --batch-sizes 1 --samples-per-prompt 1
-        --prompt-lengths 16 --response-lengths 4 --warmup 1 --iterations 2
-        --output "$CI_OUTPUT_DIR/rollout.json"
-      )
-      ;;
     *) echo "unknown DeepSpeed example: $entry_key" >&2; exit 1 ;;
   esac
 }
@@ -340,7 +314,7 @@ run_cifar_moe() (
   require_visible_devices 2 '0,1'
   export TORCH_COMPILE_DISABLE=1
   export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 2)"
-  echo "running upstream run_ds_moe.sh on devices $ASCEND_RT_VISIBLE_DEVICES"
+  echo "running upstream $entry_key on devices $ASCEND_RT_VISIBLE_DEVICES"
 
   deepspeed() {
     local -a args=(--master_port "$(master_port_for 2)")
@@ -356,6 +330,66 @@ run_cifar_moe() (
   }
 
   source "$LAUNCH_PATH"
+)
+
+run_aio_sweep() (
+  require_visible_devices 8 '0,1,2,3,4,5,6,7'
+  export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 8)"
+  ulimit -Sl "$(ulimit -Hl)"
+  local work op logs log latest status
+  work="$(mktemp -d /tmp/deepspeed-aio-XXXXXXXX)"
+  mkdir "$work/nvme0"
+  for op in write read; do
+    logs="$CI_OUTPUT_DIR/aio/$op"
+    mkdir -p "$logs"
+    # The upstream loop redirects each ds_io command to its own log.
+    timeout --kill-after=30s 50m bash -e "$LAUNCH_PATH" "$op" gpu "$work/nvme" "$logs" || {
+      status=$?
+      echo "DeepNVMe $op sweep failed (exit $status)" >&2
+      latest=''
+      for log in "$logs"/*.txt; do
+        if [[ -f "$log" && "$log" -nt "$latest" ]]; then latest="$log"; fi
+      done
+      if [[ -n "$latest" ]]; then tail -n 40 "$latest" >&2; fi
+      exit "$status"
+    }
+    for log in "$logs"/*.txt; do
+      grep -F "E2E ${op^} Speed =" "$log" || {
+        echo "Missing DeepNVMe $op result in $log" >&2
+        tail -n 40 "$log" >&2
+        exit 1
+      }
+    done
+  done
+)
+
+run_autotune() (
+  require_visible_devices 1 '0'
+  : "${AUTOTUNE_WORK:?autotuning setup is required}"
+  export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)"
+  # test_tune.sh looks for the Transformers examples under ~/projects.
+  export HOME="$AUTOTUNE_WORK"
+  cd "$AUTOTUNE_WORK/case"
+  deepspeed() {
+    local -a args=(--hostfile "$AUTOTUNE_WORK/hostfile" --master_port "$(master_port_for 132)")
+    while (( $# )); do
+      case "$1" in
+        --num_gpus=*) args+=(--num_gpus=1) ;;
+        --per_device_train_batch_size) args+=("$1" 1); shift ;;
+        --max_steps) args+=("$1" 10); shift ;;
+        *) args+=("$1") ;;
+      esac
+      shift
+    done
+    command deepspeed "${args[@]}" --max_train_samples 1024 --max_eval_samples 64 --report_to none
+  }
+  source "$LAUNCH_PATH" "${EXTRA_ARGS[@]}" 2>&1 | tee "$CI_OUTPUT_DIR/autotuning.log"
+  # run_after_tuning waits for the final launcher without checking its return code.
+  if [[ ! -s autotuning_results/ds_config_optimal.json ]] ||
+      ! grep -Fq 'Autotuning: done with running current ds config.' "$CI_OUTPUT_DIR/autotuning.log"; then
+    echo 'Missing optimal configuration or completed tuning run' >&2
+    exit 1
+  fi
 )
 
 run_hello_deepspeed() (
@@ -378,30 +412,6 @@ run_hello_deepspeed() (
 
   source "$LAUNCH_PATH"
 )
-
-run_cifar_prmoe() {
-  require_visible_devices 2 '0,1'
-  local devices
-  devices="$(first_visible_devices 2)"
-  echo "reproducing upstream run_ds_prmoe.sh on devices $devices: EP=2, experts=2/4, residual MoE"
-  echo "disabling optional torch.compile for DeepSpeed MoE helpers; eager PR-MoE/EP execution is preserved"
-  TORCH_COMPILE_DISABLE=1 \
-  ASCEND_RT_VISIBLE_DEVICES="$devices" \
-  deepspeed \
-    --master_port "$(master_port_for 3)" \
-    --num_nodes 1 \
-    --num_gpus 2 \
-    "$EXAMPLES_ROOT/training/cifar/cifar10_deepspeed.py" \
-    --deepspeed \
-    --moe \
-    --ep-world-size 2 \
-    --num-experts 2 4 \
-    --top-k 1 \
-    --mlp-type residual \
-    --noisy-gate-policy RSample \
-    --moe-param-group \
-    "${EXTRA_ARGS[@]}"
-}
 
 run_hf_autotp() {
   require_visible_devices 8 '0,1,2,3,4,5,6,7'
@@ -1302,27 +1312,6 @@ case "$entry_key" in
     run_pin_memory_example cpu_pin
     exit 0
     ;;
-  benchmarks/opsd/benchmark_hybrid_engine_rollout.py)
-    require_visible_devices 1 '0'
-    require_overlay_path --model directory
-    ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)" HF_HUB_OFFLINE=1 \
-      "$PYTHON" -m torch.distributed.run --standalone --nproc_per_node=1 \
-      "$LAUNCH_PATH" "${EXTRA_ARGS[@]}"
-    "$PYTHON" - "$CI_OUTPUT_DIR/rollout.json" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-report = json.loads(Path(sys.argv[1]).read_text())
-cases = report["cases"]
-if not report["device"].startswith("npu") or len(cases) != 1:
-    raise SystemExit("expected one HybridEngine rollout on NPU")
-if len(cases[0]["profiles"]) != 2 or not 0 < cases[0]["returned_response_length"] <= 4:
-    raise SystemExit("missing rollout measurements or generated tokens")
-print("validated HybridEngine rollout:", cases[0]["summary"])
-PY
-    exit 0
-    ;;
   training/HelloDeepSpeed/train_bert.py)
     require_visible_devices 1 '0'
     ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)" "$PYTHON" "$LAUNCH_PATH" \
@@ -1334,7 +1323,8 @@ import sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
-losses = re.findall(r'Loss: (\S+)', (out / 'baseline.log').read_text())
+log = re.sub(r'\x1b\[[0-9;]*m', '', (out / 'baseline.log').read_text())
+losses = re.findall(r'Loss: (\S+)', log)
 if not losses or not all(math.isfinite(float(x)) and float(x) > 0 for x in losses):
     raise SystemExit(f"invalid MLM losses: {losses}")
 if not any((out / 'baseline').rglob('checkpoint.iter_10.pt')):
@@ -1369,14 +1359,16 @@ PY
     require_visible_devices 8 '0,1,2,3,4,5,6,7'
     export ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 8)"
     export DEEPSPEED_REPO="$TARGET_ROOT" DEEPSPEED_LAUNCHER=deepspeed
-    export MODEL_NAME="$AUTOEP_WORK/moonlight" DATASET_NAME="$AUTOEP_WORK/alpaca"
+    export MODEL_NAME="${AUTOEP_MODEL_PATH:?Moonlight model is required}" DATASET_NAME=tatsu-lab/alpaca
     export OUTPUT_ROOT="$AUTOEP_WORK/results" NUM_GPUS=8 AUTOEP_SIZE=8
-    if ! bash "$LAUNCH_PATH"; then
+    cd "$AUTOEP_WORK"
+    bash "$LAUNCH_PATH" || {
+      status=$?
       for log in "$OUTPUT_ROOT"/*.log; do
         if [[ -f "$log" ]]; then tail -n 40 "$log"; fi
       done
-      exit 1
-    fi
+      exit "$status"
+    }
     "$PYTHON" - "$OUTPUT_ROOT/loss_comparison.csv" <<'PY'
 import csv
 import math
@@ -1395,48 +1387,16 @@ PY
     exit 0
     ;;
   training/autotuning/hf/*/test_tune.sh)
-    require_visible_devices 1 '0'
-    : "${AUTOTUNE_WORK:?autotuning dependencies/data were not exported}"
-    : "${AUTOTUNE_MODEL_PATH:?local autotuning model is required}"
-    cd "$CI_OUTPUT_DIR"
-    "$PYTHON" - "$CI_OUTPUT_DIR" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-output = Path(sys.argv[1])
-config = {'train_micro_batch_size_per_gpu': [1, 2], 'gradient_accumulation_steps': 1,
-          'zero_optimization': {'stage': 0},
-          'autotuning': {'enabled': True, 'fast': True, 'start_profile_step': 1, 'end_profile_step': 3,
-                         'results_dir': str(output / 'tuning-results'), 'exps_dir': str(output / 'tuning-experiments'),
-                         'arg_mappings': {'train_micro_batch_size_per_gpu': '--per_device_train_batch_size',
-                                          'gradient_accumulation_steps': '--gradient_accumulation_steps'}}}
-(output / 'autotuning.json').write_text(json.dumps(config))
-(output / 'hostfile').write_text('localhost slots=1\n')
-PY
-    # evaluate.load('accuracy') finds the unchanged official metric locally.
-    cd "$AUTOTUNE_WORK"
-    deepspeed --autotuning run --hostfile "$CI_OUTPUT_DIR/hostfile" --num_nodes 1 --num_gpus 1 \
-      --master_port "$(master_port_for 132)" "$AUTOTUNE_WORK/train.py" \
-      --deepspeed "$CI_OUTPUT_DIR/autotuning.json" --model_name_or_path "$AUTOTUNE_MODEL_PATH" \
-      --train_file "$AUTOTUNE_WORK/train.json" --validation_file "$AUTOTUNE_WORK/train.json" \
-      --do_train --max_steps 5 \
-      --per_device_train_batch_size 1 --save_strategy no --report_to none \
-      --output_dir "$CI_OUTPUT_DIR/train" "${EXTRA_ARGS[@]}"
-    # The native tuner can log failed experiments and exit zero without a result.
-    test -s "$CI_OUTPUT_DIR/tuning-results/ds_config_optimal.json"
+    run_autotune
     exit 0
     ;;
   compression/reasoning_aware_compression/bash_script/eval_math500.sh)
     require_visible_devices 1 '0'
     : "${VLLM_CI_MODEL_PATH:?local vLLM model is required}"
-    : "${MATH500_CI_WORK:?local MATH-500 task/data are required}"
-    export VLLM_WORKER_MULTIPROC_METHOD=spawn
-    # Preserve the shell recipe's model/sampling/metric semantics, using the
-    # current native CLI and custom-task hook to select eight local problems.
-    lighteval vllm \
-      "model_name=$VLLM_CI_MODEL_PATH,max_model_length=256,gpu_memory_utilization=0.8,override_chat_template=true,generation_parameters={max_new_tokens:16,temperature:0.6,top_p:0.95}" \
-      'ci_math500|0' --custom-tasks "$MATH500_CI_WORK/task.py" "${EXTRA_ARGS[@]}"
+    cd "$EXAMPLES_ROOT/compression/reasoning_aware_compression"
+    ASCEND_RT_VISIBLE_DEVICES="$(first_visible_devices 1)" \
+      MODEL_DIR="$VLLM_CI_MODEL_PATH" NUM_GPUS=1 MAX_NEW_TOKENS=1024 \
+      TASK='math_500|0' OUTPUT_DIR="$CI_OUTPUT_DIR/math500" bash "$LAUNCH_PATH"
     exit 0
     ;;
   benchmarks/inference/mii/run_benchmark.py|benchmarks/inference/deepspeedometer/src/deepspeedometer/benchmark_runner.py)
@@ -1444,12 +1404,7 @@ PY
     exit 0
     ;;
   deepnvme/ds_io/ds_io_sweep.sh)
-    require_visible_devices 1 '0'
-    ulimit -Sl "$(ulimit -Hl)"
-    mkdir -p "$CI_OUTPUT_DIR/aio"
-    # Same ds_io accelerator recipe as the sweep, reduced to one write/read pair.
-    ds_io "${EXTRA_ARGS[@]}" --folder_to_device_mapping "$CI_OUTPUT_DIR/aio:0"
-    ds_io "${EXTRA_ARGS[@]}" --folder_to_device_mapping "$CI_OUTPUT_DIR/aio:0" --read
+    run_aio_sweep
     exit 0
     ;;
   training/deepspeed_finetune_demo/evaluate/gsm8k/gen_gsm8k.py|training/deepspeed_finetune_demo/evaluate/mmlu/gen_mmlu.py|compression/reasoning_aware_compression/collect_traces.py)
@@ -1472,16 +1427,12 @@ PY
     "$PYTHON" "$LAUNCH_PATH" "${EXTRA_ARGS[@]}"
     exit 0
     ;;
-  training/cifar/run_ds_moe.sh)
+  training/cifar/run_ds_moe.sh|training/cifar/run_ds_prmoe.sh)
     run_cifar_moe
     exit 0
     ;;
   training/HelloDeepSpeed/run_ds.sh)
     run_hello_deepspeed
-    exit 0
-    ;;
-  training/cifar/run_ds_prmoe.sh)
-    run_cifar_prmoe
     exit 0
     ;;
   training/tensor_parallel/hf_integration/train.py)

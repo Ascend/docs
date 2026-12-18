@@ -101,7 +101,20 @@ from transformers import AutoTokenizer
 from safetensors import safe_open
 
 
-def validate_snapshot(local, kind):
+MOONLIGHT_REVISION = '476b36a473d4467f94469414bef6cee75c9c8172'
+MOONLIGHT = 'moonshotai/Moonlight-16B-A3B'
+MOONLIGHT_ASSETS = {
+    'model.safetensors.index.json': 'b21dee4e168d9967b4407bdf945cf382a5449ce5be4f60163119942b36c06aef',
+    'config.json': '64513a4aa6ffd2337215ea80c880491ad54a180ffb66a53dd9e178c6f8e9f76c',
+    'configuration_deepseek.py': '54f29dd0d56e9a13f639c703e524daa71794e360050012aea3788ad7cfc38b17',
+    'modeling_deepseek.py': 'd213ef2ad5e8608427d27176aeb345add6f74405a346fb2734db8159697ee240',
+    'tiktoken.model': 'b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103',
+    'tokenization_moonshot.py': '11b6c72b07381146bbde5e987e927b134a5a1a7e22741693024237b53dd23557',
+    'tokenizer_config.json': '566eff6d3b862587c620edb402dc76417c582605c79e2c9a4bca333a73f44fcb',
+}
+
+
+def validate_snapshot(local, kind, model_id):
     root = Path(local)
     if not (root / 'config.json').is_file():
         raise RuntimeError(f'model config missing: {root}')
@@ -127,6 +140,13 @@ def validate_snapshot(local, kind):
         with safe_open(str(root / shard), framework='np') as weights:
             if not list(weights.keys()):
                 raise RuntimeError(f'empty model safetensors: {shard}')
+    if model_id == MOONLIGHT:
+        # Verify the pinned config and remote code before the upstream trainer imports it.
+        for name, digest in MOONLIGHT_ASSETS.items():
+            if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+                raise ValueError(f'Moonlight file checksum mismatch: {name}')
+        print(f'validated Moonlight model and {len(shards)} weight shards: {root}', flush=True)
+        return
     vocab_files = ('tokenizer.json', 'vocab.json', 'vocab.txt', 'spm.model', 'spiece.model', 'tokenizer.model')
     if not any((root / name).is_file() and (root / name).stat().st_size for name in vocab_files):
         raise ValueError('missing tokenizer vocabulary')
@@ -164,7 +184,6 @@ def validate_components(local):
 
 ALIASES = {
     'AI-ModelScope/bert-base-cased': 'google-bert/bert-base-cased',
-    'AI-ModelScope/bert-base-uncased': 'google-bert/bert-base-uncased',
     'AI-ModelScope/bert-large-cased': 'google-bert/bert-large-cased',
     'AI-ModelScope/bert-large-uncased': 'google-bert/bert-large-uncased',
     'AI-ModelScope/distilbert-base-uncased': 'distilbert/distilbert-base-uncased',
@@ -183,13 +202,7 @@ ALIASES = {
 A2_ALTERNATIVES = {
     'facebook/opt-125m': ('opt', ['facebook/opt-350m']),
     'AI-ModelScope/bert-large-cased': ('bert', ['AI-ModelScope/bert-base-cased']),
-    'AI-ModelScope/bert-large-uncased': ('bert', ['AI-ModelScope/bert-base-uncased']),
     'AI-ModelScope/roberta-large': ('roberta', ['AI-ModelScope/roberta-base']),
-    'AI-ModelScope/gpt2-medium': ('gpt2', ['AI-ModelScope/gpt2']),
-    'AI-ModelScope/gpt2-large': ('gpt2', ['AI-ModelScope/gpt2-medium', 'AI-ModelScope/gpt2']),
-    'openai-community/gpt2-xl': ('gpt2', [
-        'AI-ModelScope/gpt2-large', 'AI-ModelScope/gpt2-medium', 'AI-ModelScope/gpt2',
-    ]),
     'HuggingFaceTB/SmolLM2-135M': ('llama', ['HuggingFaceTB/SmolLM2-135M-Instruct']),
 }
 
@@ -231,6 +244,8 @@ def find_cached_model(model_id, validate):
 
 
 HF_HOSTS = ('huggingface.co', 'hf-mirror.com')
+PROBE_MIB = 8
+PROBE_TIMEOUT = 15
 
 
 def report(message):
@@ -241,20 +256,30 @@ def report(message):
 
 
 def probe_weight(url):
-    size = 512 * 1024
+    size = PROBE_MIB * 1024 * 1024
     try:
         result = subprocess.run([
-            'curl', '-fsSL', '--max-time', '10', '--range', f'0-{size - 1}',
+            'curl', '-fsSL', '--max-time', str(PROBE_TIMEOUT), '--range', f'0-{size - 1}',
             '--max-filesize', str(size), '--output', os.devnull,
-            '--write-out', '%{http_code} %{size_download} %{time_total} %{url_effective}', url,
-        ], capture_output=True, text=True, timeout=12)
-        status, received, elapsed, final_url = result.stdout.split(maxsplit=3)
-        if not result.returncode and status == '206' and int(received) == size and float(elapsed) > 0:
-            speed = size / 1024 / float(elapsed)
-            return speed, f'{speed:.0f} KiB/s via {urlsplit(final_url).hostname}'
-        return 0, f'HTTP {status}, curl {result.returncode}, {received} bytes'
+            '--write-out', '%{http_code} %{size_download} %{time_starttransfer} %{time_total} %{url_effective}', url,
+        ], capture_output=True, text=True, timeout=PROBE_TIMEOUT + 2)
+        status, received, first_byte, total, final_url = result.stdout.split(maxsplit=4)
+        received = int(received)
+        first_byte = float(first_byte)
+        seconds = float(total) - first_byte
+        complete = result.returncode == 0 and received == size
+        # Rank timed-out ranges below complete probes, even if the last bytes arrived quickly.
+        partial = result.returncode == 28 and 0 < received < size
+        if status == '206' and seconds > 0 and (complete or partial):
+            mib = received / (1024 * 1024)
+            speed = mib / seconds
+            note = f', timed out at {mib:.2f} MiB' if partial else ''
+            return (complete, speed), (
+                f'{speed:.2f} MiB/s (TTFB {first_byte:.2f}s{note}) via {urlsplit(final_url).hostname}'
+            )
+        return (False, 0), f'HTTP {status}, curl {result.returncode}, {received} bytes'
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return 0, type(exc).__name__
+        return (False, 0), type(exc).__name__
 
 
 def download_order(model_id, hf_repo, weight):
@@ -265,7 +290,7 @@ def download_order(model_id, hf_repo, weight):
     with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         results = dict(zip(urls, pool.map(probe_weight, urls.values())))
     order = sorted(results, key=lambda source: results[source][0], reverse=True)
-    report(f'{model_id} probe (512 KiB): ' + ', '.join(f'{name} {results[name][1]}' for name in order))
+    report(f'{model_id} probe ({PROBE_MIB} MiB): ' + ', '.join(f'{name} {results[name][1]}' for name in order))
     return order
 
 
@@ -274,8 +299,11 @@ def download_hf(host, repo, cache, weight, sd15):
     from huggingface_hub.utils import filter_repo_objects
 
     endpoint = f'https://{host}'
-    info = HfApi(endpoint=endpoint, token=False).model_info(repo, files_metadata=True, timeout=15)
+    revision = MOONLIGHT_REVISION if repo == MOONLIGHT else None
+    info = HfApi(endpoint=endpoint, token=False).model_info(repo, revision=revision, files_metadata=True, timeout=15)
     assets = [weight, '*.json', '*.model', '*.txt', 'chat_template.jinja']
+    if repo == MOONLIGHT:
+        assets = [*MOONLIGHT_ASSETS, 'generation_config.json', 'model-*-of-*.safetensors']
     files = filter_repo_objects(info.siblings, key=lambda f: f.rfilename,
                                 allow_patterns=patterns if sd15 else assets,
                                 ignore_patterns=None if sd15 else ['*/*'])
@@ -315,7 +343,7 @@ def resolve_model(model_id, sd15):
         if sd15:
             validate_components(path)
         else:
-            validate_snapshot(path, kind)
+            validate_snapshot(path, kind, model_id)
 
     for repo in [model_id, *alternatives]:
         local = find_cached_model(repo, validate)
@@ -331,11 +359,13 @@ def resolve_model(model_id, sd15):
         ignored.append('*.bin')
     hf_repo = ALIASES.get(model_id, model_id) if model_id.startswith('AI-ModelScope/') else model_id
     weight = 'model.safetensors'
-    if model_id in ('facebook/opt-125m', 'microsoft/deberta-v3-small', 'google/electra-base-generator'):
+    if model_id in ('facebook/opt-125m', 'microsoft/deberta-v2-xxlarge', 'google/electra-base-generator'):
         weight = 'pytorch_model.bin'
     if sd15:
         weight = 'unet/diffusion_pytorch_model.safetensors'
-    order = download_order(model_id, hf_repo, weight) if a2 else ['ModelScope'] * 3
+    if model_id == MOONLIGHT:
+        weight = 'model-1-of-27.safetensors'
+    order = download_order(model_id, hf_repo, weight)
     for attempt, source in enumerate(order, 1):
         print(f'Downloading {model_id} from {source} (attempt {attempt}/{len(order)})', flush=True)
         started = time.monotonic()
@@ -1237,7 +1267,7 @@ if sys.argv[1] in {"deepspeed", "ds_qwen3_zero3", "ds_autoep_checkpoint", "ds_ci
                   "ds_pin_memory", "ds_zenflow_finetune", "ds_opsd", "ds_finetune_demo",
                   "ds_sd_distil", "ds_opsd_decode", "ds_legacy_inference_bench", "ds_hf_ds_compare",
                   "ds_fill_mask_bert", "ds_fill_mask_electra", "ds_fill_mask_roberta",
-                  "ds_t5_translation", "ds_hybrid_rollout", "ds_asr_ctc"}:
+                  "ds_t5_translation", "ds_asr_ctc"}:
     accelerator = get_accelerator()._name
     available = torch.npu.is_available()
     print("runtime accelerator:", accelerator, "NPU available:", available)
@@ -1729,27 +1759,6 @@ setup_ds_math500() {
   install_example_dependencies \
     'lighteval[math] @ git+https://github.com/huggingface/lighteval.git@b634749d160b080071b9a8e3f5e5a7153dd130c0' \
     ray more_itertools
-  local work="$GITHUB_WORKSPACE/.ci/deepspeed-math500"
-  python - "$work" "$FIXTURE_DIR/ci_gsm8k_8.jsonl" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-work, fixture = map(Path, sys.argv[1:])
-(work / 'data').mkdir(parents=True, exist_ok=True)
-rows = [json.loads(line) for line in fixture.read_text().splitlines()]
-with (work / 'data/test.jsonl').open('w') as output:
-    for row in rows:
-        answer = row['answer'].split('####')[-1].strip()
-        output.write(json.dumps({'problem': row['question'], 'solution': answer, 'answer': answer}) + '\n')
-(work / 'task.py').write_text(
-    'import os\nfrom dataclasses import replace\n'
-    'from lighteval.tasks.tasks.math_500 import math_500\n'
-    'TASKS_TABLE = [replace(math_500, name="ci_math500", '
-    'hf_repo=os.environ["MATH500_DATA_PATH"], generation_size=16)]\n'
-)
-PY
-  printf 'MATH500_CI_WORK=%s\nMATH500_DATA_PATH=%s/data\n' "$work" "$work" >> "$GITHUB_ENV"
 }
 
 setup_ds_autotune() {
@@ -1758,19 +1767,31 @@ setup_ds_autotune() {
   install_deepspeed_source
   install_example_dependencies 'transformers==4.57.6' 'datasets==3.6.0' \
     'accelerate>=1.10.1,<2' 'evaluate==0.4.6' scikit-learn "$sentencepiece" "$protobuf" tabulate
-  ms_download_models "AUTOTUNE_MODEL_PATH=$model"
-  local work="$GITHUB_WORKSPACE/.ci/deepspeed-autotune"
-  mkdir -p "$work"
-  curl -fL "https://raw.githubusercontent.com/huggingface/transformers/v4.57.6/examples/pytorch/$script" \
-    -o "$work/train.py"
-  if [[ "$script" == text-classification/* ]]; then
-    cp "$FIXTURE_DIR/ci_mnli_8.jsonl" "$work/train.json"
-    mkdir -p "$work/accuracy"
-    curl -fL https://raw.githubusercontent.com/huggingface/evaluate/v0.4.6/metrics/accuracy/accuracy.py \
-      -o "$work/accuracy/accuracy.py"
-  else
-    cp "$FIXTURE_DIR/ci_rac_8.jsonl" "$work/train.json"
-  fi
+  DS_EXACT_MODEL=1 ms_download_models "AUTOTUNE_MODEL_PATH=$model"
+  local work src model_name metric examples config
+  work="$(mktemp -d /tmp/deepspeed-autotune-XXXXXXXX)"
+  src="$(dirname "$EXAMPLES_ROOT/$EXAMPLE_PATH")"
+  examples="$work/projects/transformers/examples/pytorch"
+  mkdir -p "$work/case" "$examples/$(dirname "$script")"
+  curl -fsSL "https://raw.githubusercontent.com/huggingface/transformers/v4.57.6/examples/pytorch/$script" \
+    -o "$examples/$script"
+
+  # Keep test_tune.sh's relative model and configuration paths intact.
+  model_name="${model#AI-ModelScope/}"
+  model_name="${model_name#openai-community/}"
+  mkdir -p "$work/case/$(dirname "$model_name")"
+  ln -s "$AUTOTUNE_MODEL_PATH" "$work/case/$model_name"
+  ln -s "$src/../dsconfigs" "$work/dsconfigs"
+  for config in "$src"/ds_config*.json; do
+    if [[ -f "$config" ]]; then ln -s "$config" "$work/case/"; fi
+  done
+  metric=accuracy
+  if [[ "$script" == text-classification/* ]]; then metric=glue; fi
+  mkdir -p "$work/case/$metric"
+  curl -fsSL "https://raw.githubusercontent.com/huggingface/evaluate/v0.4.6/metrics/$metric/$metric.py" \
+    -o "$work/case/$metric/$metric.py"
+  printf 'localhost slots=1\n' > "$work/hostfile"
+
   # Autotuner's native scheduler uses localhost SSH/pdsh for experiment cleanup.
   # Keys and configuration belong only to this CI container, never the host.
   apt-get install -y pdsh openssh-server
@@ -1793,7 +1814,7 @@ setup_ds_autotune() {
 setup_ds_autotune_bert() { setup_ds_autotune AI-ModelScope/bert-base-cased text-classification/run_glue.py; }
 setup_ds_autotune_deberta() {
   # SentencePiece 0.2.3's generated code requires a newer Protobuf runtime.
-  setup_ds_autotune microsoft/deberta-v3-small text-classification/run_glue.py \
+  setup_ds_autotune microsoft/deberta-v2-xxlarge text-classification/run_glue.py \
     'sentencepiece==0.2.2' 'protobuf==3.20.3'
   python - <<'PY'
 import os
@@ -1811,78 +1832,22 @@ setup_ds_autoep_checkpoint() {
   install_example_dependencies 'transformers==5.3.0' 'accelerate>=1.0,<2' \
     'datasets==3.6.0' safetensors tiktoken blobfile wandb ninja
   apt-get install -y build-essential
-  python - "$FIXTURE_DIR/ci_alpaca_16.json" <<'PY'
-import hashlib
-import json
-import os
-from pathlib import Path
-import sys
-import tempfile
-
-import requests
-import torch
-from safetensors.torch import save_file
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-from transformers.utils import import_utils
-
-revision = '476b36a473d4467f94469414bef6cee75c9c8172'
-repo = 'moonshotai/Moonlight-16B-A3B'
-assets = {
-    'config.json': '64513a4aa6ffd2337215ea80c880491ad54a180ffb66a53dd9e178c6f8e9f76c',
-    'configuration_deepseek.py': '54f29dd0d56e9a13f639c703e524daa71794e360050012aea3788ad7cfc38b17',
-    'modeling_deepseek.py': 'd213ef2ad5e8608427d27176aeb345add6f74405a346fb2734db8159697ee240',
-    'tiktoken.model': 'b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103',
-    'tokenization_moonshot.py': '11b6c72b07381146bbde5e987e927b134a5a1a7e22741693024237b53dd23557',
-    'tokenizer_config.json': '566eff6d3b862587c620edb402dc76417c582605c79e2c9a4bca333a73f44fcb',
-}
-work = Path(tempfile.mkdtemp(prefix='ds-autoep-', dir='/tmp'))
-model_dir = work / 'moonlight'
-model_dir.mkdir()
-snapshot = Path('/root/.cache/huggingface/hub/models--moonshotai--Moonlight-16B-A3B/snapshots') / revision
-for name, digest in assets.items():
-    file = snapshot / name
-    content = file.read_bytes() if file.is_file() else b''
-    if hashlib.sha256(content).hexdigest() != digest:
-        response = requests.get(f'https://hf-mirror.com/{repo}/resolve/{revision}/{name}', timeout=120)
-        response.raise_for_status()
-        content = response.content
-    if hashlib.sha256(content).hexdigest() != digest:
-        raise SystemExit(f'Moonlight file checksum mismatch: {name}')
-    (model_dir / name).write_bytes(content)
-
-# Match finetune_llama.py when loading Moonlight's legacy modeling code.
-if not hasattr(import_utils, 'is_torch_fx_available'):
-    import_utils.is_torch_fx_available = lambda: hasattr(torch, 'fx')
-torch.manual_seed(42)
-config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
-if isinstance(config.rope_scaling, dict) and config.rope_scaling.get('rope_type') == 'default':
-    config.rope_scaling = None
-config.update(dict(num_hidden_layers=2, hidden_size=256, intermediate_size=512,
-                   moe_intermediate_size=128, n_routed_experts=8, num_experts_per_tok=2,
-                   num_attention_heads=4, num_key_value_heads=4, kv_lora_rank=64,
-                   qk_nope_head_dim=32, qk_rope_head_dim=32, v_head_dim=64,
-                   max_position_embeddings=128))
-model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
-# Moonlight's list-valued _tied_weights_keys is incompatible with the Transformers 5 model saver.
-config.save_pretrained(model_dir)
-save_file(model.to(torch.bfloat16).state_dict(), model_dir / 'model.safetensors', metadata={'format': 'pt'})
-AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
-rows = json.loads(Path(sys.argv[1]).read_text())
-dataset = work / 'alpaca'
-dataset.mkdir()
-with (dataset / 'train.jsonl').open('w') as handle:
-    for row in rows * 4:
-        print(json.dumps(row), file=handle)
-with open(os.environ['GITHUB_ENV'], 'a') as env:
-    print(f'AUTOEP_WORK={work}', file=env)
-PY
-}
-
-setup_ds_hybrid_rollout() {
-  install_deepspeed_source
-  # DeepSpeed's HybridEngine OPT policy requires the legacy tuple-cache interface.
-  install_example_dependencies 'transformers==4.46.3' 'accelerate>=1.10.1,<2' safetensors
-  ms_download_models 'OPT_125M_PATH=facebook/opt-125m'
+  ms_download_models 'AUTOEP_MODEL_PATH=moonshotai/Moonlight-16B-A3B'
+  local work file cached
+  work="$(mktemp -d /tmp/ds-autoep-XXXXXXXX)"
+  mkdir -p "$work/tatsu-lab/alpaca"
+  file=data/train-00000-of-00001-a09b74b3ef9c3b56.parquet
+  for cached in /root/.cache/huggingface/hub/datasets--tatsu-lab--alpaca/snapshots/*/"$file"; do
+    if [[ -s "$cached" ]]; then
+      ln -s "$cached" "$work/tatsu-lab/alpaca/train.parquet"
+      break
+    fi
+  done
+  if [[ ! -s "$work/tatsu-lab/alpaca/train.parquet" ]]; then
+    curl -fsSL --retry 2 "$HF_ENDPOINT/datasets/tatsu-lab/alpaca/resolve/main/$file" \
+      -o "$work/tatsu-lab/alpaca/train.parquet"
+  fi
+  printf 'AUTOEP_WORK=%s\n' "$work" >> "$GITHUB_ENV"
 }
 
 setup_ds_qwen3_zero3() {
