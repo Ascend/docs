@@ -38,6 +38,9 @@ echo "Installing cache-dit and dependencies..."
 # official pairing (same torch line as the diffusers project).
 ASCEND_PIP_INDEX=https://repo.huaweicloud.com/ascend/repos/pypi
 
+export PIP_INDEX_URL="${PIP_INDEX_URL:-https://repo.huaweicloud.com/repository/pypi/simple}"
+unset PIP_TRUSTED_HOST
+
 pip_ascend() {
   python3 -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
@@ -78,6 +81,12 @@ pip3 install "modelscope==1.37.0"
 # via GITHUB_ENV); default to 0 only when running outside the engine.
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+# A3 池访问不到 huggingface.co，FLUX.1-dev 又是 gated 仓库，直接跳过 HF
+# 分支，由 hub_cache.py 走 ModelScope。
+if [[ "${RUNNER_NAME:-}" == linux-aarch64-a3-* ]]; then
+  export HF_HUB_OFFLINE=1
+fi
 
 # Source CANN environment if available
 if [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
