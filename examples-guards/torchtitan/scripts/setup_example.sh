@@ -17,7 +17,6 @@ PROFILE="$1"
 
 # The examples engine no longer ships a pip cache; use the public mirrors.
 export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi"
-export PIP_TRUSTED_HOST="mirrors.aliyun.com,repo.huaweicloud.com,pypi.org"
 
 # pip 源按顺序探测：集群内缓存（8 MB/s）→ 华为云 → 阿里云 → 清华。
 # 公网出口只有 ~250 kB/s，A3 池子上装 requirements.txt 就要十几分钟。
@@ -49,11 +48,15 @@ except Exception:
 PY
         then
             export PIP_INDEX_URL="$candidate"
+            # pip takes PIP_TRUSTED_HOST as a whitespace-separated list, so a
+            # comma-joined value is read as one (wrong) host and the HTTP
+            # index gets ignored. The HTTPS mirrors need no trusted host.
             case "$candidate" in
                 http://cache-service.*)
-                    export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local,$PIP_TRUSTED_HOST"
+                    export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local"
                     ;;
                 *)
+                    unset PIP_TRUSTED_HOST
                     ;;
             esac
             echo "pip index: $PIP_INDEX_URL"
