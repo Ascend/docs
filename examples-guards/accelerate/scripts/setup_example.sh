@@ -16,11 +16,72 @@ pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
+# 探测 URL 是否有响应；TLS 信任问题算可达（那是本机证书问题，不是网络问题）。
+url_reachable() {
+  python - "$1" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+# pip 源按顺序探测：集群内缓存（8 MB/s）→ 华为云 → 阿里云 → 清华。
+# 公网出口只有 ~250 kB/s，装 torch 就要 7.5 分钟，setup 装栈就吃掉大半 timeout。
 select_pip_index() {
-  # The in-cluster pip cache was decommissioned; use the public mirror.
-  export PIP_INDEX_URL="${FALLBACK_PIP_INDEX:-${ALIYUN_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple}}"
+  local candidate
+  for candidate in \
+      "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
+      "https://repo.huaweicloud.com/repository/pypi/simple" \
+      "${ALIYUN_PIP_INDEX}" \
+      "https://pypi.tuna.tsinghua.edu.cn/simple"; do
+    if url_reachable "$candidate"; then
+      export PIP_INDEX_URL="$candidate"
+      case "$candidate" in
+        http://cache-service.*)
+          export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local"
+          ;;
+        *)
+          unset PIP_TRUSTED_HOST
+          ;;
+      esac
+      echo "pip index: $PIP_INDEX_URL"
+      return
+    fi
+    echo "pip index candidate unreachable, skipping: $candidate" >&2
+  done
+  export PIP_INDEX_URL="${ALIYUN_PIP_INDEX}"
   unset PIP_TRUSTED_HOST
-  echo "pip index: $PIP_INDEX_URL"
+  echo "pip index: $PIP_INDEX_URL (fallback)"
+}
+
+# A3 池子连不上 huggingface.co（503），改走 hf-mirror.com；镜像不提供 Xet 分片。
+# 写进 GITHUB_ENV，让 run 阶段继承——example 自己也会在运行时拉模型/数据集。
+select_hf_endpoint() {
+  local endpoint=https://huggingface.co
+  if ! url_reachable "$endpoint/api/models/bert-base-cased"; then
+    endpoint=https://hf-mirror.com
+  fi
+  export HF_ENDPOINT="$endpoint"
+  echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
+  if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
+    export HF_HUB_DISABLE_XET=1
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
+  fi
+  echo "hugging face endpoint: $HF_ENDPOINT"
 }
 
 ensure_torch_stack() {
@@ -42,51 +103,72 @@ raise SystemExit(
   pip_ascend torch==2.9.0 torch_npu==2.9.0.post2
 }
 
-# Smoke-validate the planted NLP assets by actually loading them (all
-# cache hits, no network): bert-base-cased via the bare hardcoded id,
-# then MRPC through datasets. This is the pre-2026-09-16 behavior,
-# now backed by the ModelScope plant instead of hf-mirror downloads.
+# 写出 HF 下载重试助手：镜像对匿名 'api' 限流（429），偶发还会卡住。
+write_hf_retry_helper() {
+  cat > "${GITHUB_WORKSPACE}/hf_retry.py" <<'PY'
+"""Retry helper for Hugging Face downloads (the mirror rate-limits)."""
+import time
+
+
+def retry(fn, attempts=6, base_sleep=20, what="download"):
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - retry every failure
+            last = exc
+            if attempt == attempts:
+                break
+            wait = base_sleep * attempt
+            print(f"{what}: attempt {attempt}/{attempts} failed ({exc!r}), "
+                  f"retrying in {wait}s", flush=True)
+            time.sleep(wait)
+    raise SystemExit(f"{what}: giving up after {attempts} attempts: {last!r}")
+PY
+  export PYTHONPATH="${GITHUB_WORKSPACE}${PYTHONPATH:+:$PYTHONPATH}"
+}
+
+# Smoke-validate the planted NLP assets: bert-base-cased + MRPC.
 validate_nlp_assets() {
   python - <<'PY'
 import os
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+from hf_retry import retry
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
-tok = AutoTokenizer.from_pretrained("bert-base-cased")
+tok = retry(lambda: AutoTokenizer.from_pretrained("bert-base-cased"),
+            what="bert-base-cased tokenizer")
 print("bert-base-cased tokenizer OK, vocab_size:", tok.vocab_size)
-model = AutoModelForSequenceClassification.from_pretrained("bert-base-cased", num_labels=2)
+model = retry(lambda: AutoModelForSequenceClassification.from_pretrained(
+    "bert-base-cased", num_labels=2), what="bert-base-cased model")
 print("bert-base-cased model OK, params:", sum(p.numel() for p in model.parameters()) / 1e6, "M")
 from datasets import load_dataset
-ds = load_dataset("nyu-mll/glue", "mrpc")
+ds = retry(lambda: load_dataset("nyu-mll/glue", "mrpc"), what="mrpc dataset")
 print("mrpc splits:", {k: len(v) for k, v in ds.items()})
 PY
 }
 
-# Smoke-validate the SmolLM + wikitext plants (cache hits only).
+# Smoke-validate the SmolLM + wikitext plants.
 validate_ar_assets() {
   python - <<'PY'
 import os
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+from hf_retry import retry
 from transformers import AutoModelForCausalLM, AutoTokenizer
-AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-360M")
-AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM-360M")
+retry(lambda: AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-360M"),
+      what="SmolLM-360M tokenizer")
+retry(lambda: AutoModelForCausalLM.from_pretrained("HuggingFaceTB/SmolLM-360M"),
+      what="SmolLM-360M model")
 from datasets import load_dataset
-ds = load_dataset("Salesforce/wikitext", "wikitext-2-v1")
+ds = retry(lambda: load_dataset("Salesforce/wikitext", "wikitext-2-v1"),
+           what="wikitext-2-v1 dataset")
 print("smollm OK, wikitext-2 splits:", {k: len(v) for k, v in ds.items()})
 PY
 }
 
-# Smoke-validate the planted inference models: resolve the snapshot via
-# refs/main and check the weight files exist. A full from_pretrained
-# here would just duplicate what the example does.
-# NOTE: deliberately NOT snapshot_download(local_files_only=True) on the
-# planted-cache path — huggingface_hub 1.x caches the full HF repo listing
-# (trees/<sha>.json, written by any earlier networked call) and then
-# *requires* every listed file to exist, including .gitattributes — which
-# ModelScope snapshots never contain (verified). The plant's contract is
-# "from_pretrained finds its files", so when the plant is present we only
-# per-file check. When the plant is absent (cold runner), fall back to a
-# straight huggingface.co snapshot_download — runners can reach HF
-# directly now, and a real HF snapshot contains the full listing.
+# Smoke-validate the planted inference models: refs/main 在就查权重文件，
+# 缺了就重下缺的文件（503 打断的下载会留下"refs/main 在、权重没下全"的残骸）。
+# 不用 snapshot_download(local_files_only=True)：它会要求 listing 里的每个
+# 文件都在，ModelScope 快照没有 .gitattributes，一查就炸。
 validate_infer_assets() {
   # $1 = infer group name
   python - "$1" <<'PY'
@@ -114,18 +196,35 @@ hub_root = Path(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingfa
 repo_dir = f"models--{repo.replace('/', '--')}"
 refs = hub_root / repo_dir / "refs" / "main"
 
-if not refs.is_file():
-    print(f"{repo}: planted snapshot absent, downloading from huggingface.co", flush=True)
-    from huggingface_hub import snapshot_download
-    snapshot_download(repo)
-    if not refs.is_file():
-        raise SystemExit(f"{repo}: download did not materialize refs/main")
 
-sha = refs.read_text().strip()
-snap = hub_root / repo_dir / "snapshots" / sha
-missing = [f for f in must_have if not (snap / f).is_file()]
+def snapshot_dir():
+    if not refs.is_file():
+        return None
+    return hub_root / repo_dir / "snapshots" / refs.read_text().strip()
+
+
+def missing_files(snap):
+    if snap is None:
+        return list(must_have)
+    return [f for f in must_have if not (snap / f).is_file()]
+
+
+snap = snapshot_dir()
+missing = missing_files(snap)
 if missing:
-    raise SystemExit(f"{repo}: seeded snapshot missing {missing}")
+    # 重下缺的文件即可，不整仓重下：allow_patterns 顺带捞上配置文件，
+    # 跳过 .bin/.ckpt 重复格式。
+    print(f"{repo}: snapshot incomplete ({missing}), downloading the missing files",
+          flush=True)
+    from huggingface_hub import snapshot_download
+    from hf_retry import retry
+    retry(lambda: snapshot_download(
+        repo, allow_patterns=list(must_have) + ["*.json", "*.txt", "*.model"]),
+        what=f"{repo} snapshot")
+    snap = snapshot_dir()
+    missing = missing_files(snap)
+    if missing:
+        raise SystemExit(f"{repo}: snapshot still missing {missing}")
 print(f"{repo} seeded snapshot OK: {snap}")
 
 # tts / llava additionally need their datasets, which are NOT on
@@ -166,9 +265,10 @@ prepare_pets_data() {
   python - <<PY
 import os
 os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+from hf_retry import retry
 from datasets import load_dataset
 DST = "$dst"
-ds = load_dataset("timm/oxford-iiit-pet")
+ds = retry(lambda: load_dataset("timm/oxford-iiit-pet"), what="oxford-iiit-pet dataset")
 n = 0
 for split in ("train", "test"):
     for r in ds[split]:
@@ -182,6 +282,26 @@ for split in ("train", "test"):
 print(f"wrote {n} images to {DST}")
 PY
   echo "pets dataset ready: $(ls "$dst" | wc -l) files"
+}
+
+# Pre-stage the timm ResNet50d weights cv_example.py loads: a stalled
+# transfer from the mirror used to hang the example until the job timeout.
+stage_timm_weights() {
+  python - <<'PY'
+import os
+os.environ.setdefault("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+from hf_retry import retry
+from timm import create_model
+
+
+def load():
+    model = create_model("resnet50d", pretrained=True)
+    print("timm resnet50d weights OK, params:",
+          sum(p.numel() for p in model.parameters()) / 1e6, "M")
+
+
+retry(load, what="timm resnet50d weights")
+PY
 }
 
 setup_accelerate-nlp() {
@@ -267,6 +387,7 @@ print('timm', timm.__version__,
       '/ torchvision', torchvision.__version__)
 "
   prepare_pets_data
+  stage_timm_weights
 }
 
 # Shared pip stack for the four inference/distributed examples. Each
@@ -319,6 +440,19 @@ supported_profiles() {
     | paste -sd' ' -
 }
 
+# A3 的 ~/.cache 是跨 job 共享的卷：并发 job build 同一个 dataset 时，
+# datasets 的 builder 临时目录（<hash>.incomplete）会被另一个 job 删掉。
+# A3 侧改用 per-job 的 datasets 缓存目录；A2 侧不动（有预置缓存）。
+select_datasets_cache() {
+  if [[ "${RUNNER_NAME:-}" != *a3* ]]; then
+    return
+  fi
+  export HF_DATASETS_CACHE="${GITHUB_WORKSPACE}/.hf-datasets"
+  mkdir -p "$HF_DATASETS_CACHE"
+  echo "HF_DATASETS_CACHE=$HF_DATASETS_CACHE" >> "$GITHUB_ENV"
+  echo "datasets cache (per-job): $HF_DATASETS_CACHE"
+}
+
 if ! declare -F "setup_${PROFILE}" >/dev/null 2>&1; then
   echo "unknown profile: ${PROFILE} (supported: $(supported_profiles))" >&2
   exit 1
@@ -328,16 +462,15 @@ TARGET_ROOT="${TARGET_ROOT:?TARGET_ROOT is required}"
 GITHUB_WORKSPACE="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
 GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
-# Runners can now reach huggingface.co directly: leave HF_ENDPOINT and
-# Xet at their defaults (no HF_HUB_DISABLE_XET override) so any residual
-# download goes straight to HF, xet-backed repos included.
-
 HERE=$(cd "$(dirname "$0")" && pwd)
 export PIP_CONSTRAINT="$(cd "$HERE/.." && pwd)/constraints-npu.txt"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 select_pip_index
+select_hf_endpoint
+select_datasets_cache
+write_hf_retry_helper
 python -m pip install -U pip setuptools wheel
 ensure_torch_stack
 
