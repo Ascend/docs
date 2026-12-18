@@ -75,6 +75,34 @@ except urllib.error.HTTPError:
   echo "pip index: $PIP_INDEX_URL"
 }
 
+# A3 池子连不上 huggingface.co（503），改走 hf-mirror.com；镜像不提供 Xet 分片。
+# 写进 GITHUB_ENV，让 run 阶段继承——训练 CLI 自己也会在运行时拉模型/数据集。
+select_hf_endpoint() {
+  local endpoint=https://huggingface.co
+  if ! python -c "
+import sys
+import urllib.error
+import urllib.request
+url = sys.argv[1] + '/api/models/Qwen/Qwen2.5-0.5B-Instruct'
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except Exception:
+    sys.exit(1)
+" "$endpoint"; then
+    endpoint=https://hf-mirror.com
+  fi
+  export HF_ENDPOINT="$endpoint"
+  echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
+  if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
+    export HF_HUB_DISABLE_XET=1
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
+  fi
+  echo "hugging face endpoint: $HF_ENDPOINT"
+}
+
 ensure_torch_stack() {
   # specforge Quick-start uses torch 2.10.0 + torch_npu 2.10.0.post6. The CANN
   # image ships neither, so install the pair when missing (torch and torch_npu
@@ -309,6 +337,7 @@ export PIP_CONSTRAINT="$(cd "$HERE/.." && pwd)/constraints-npu.txt"
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 select_pip_index
+select_hf_endpoint
 python -m pip install -U pip setuptools wheel
 ensure_torch_stack
 "setup_${PROFILE}"
