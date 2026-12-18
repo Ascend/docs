@@ -16,9 +16,57 @@ set -euo pipefail
 PROFILE="$1"
 
 # The examples engine no longer ships a pip cache; use the public mirrors.
-export PIP_INDEX_URL="https://mirrors.aliyun.com/pypi/simple"
 export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi"
-export PIP_TRUSTED_HOST="mirrors.aliyun.com,repo.huaweicloud.com,pypi.org"
+
+# pip 源按顺序探测：集群内缓存（8 MB/s）→ 华为云 → 阿里云 → 清华。
+# 公网出口只有 ~250 kB/s，A3 池子上装 requirements.txt 就要十几分钟。
+select_pip_index() {
+    local candidate
+    for candidate in \
+        "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
+        "https://repo.huaweicloud.com/repository/pypi/simple" \
+        "https://mirrors.aliyun.com/pypi/simple" \
+        "https://pypi.tuna.tsinghua.edu.cn/simple"; do
+        if python - "$candidate" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
+except Exception:
+    sys.exit(1)
+PY
+        then
+            export PIP_INDEX_URL="$candidate"
+            # pip takes PIP_TRUSTED_HOST as a whitespace-separated list, so a
+            # comma-joined value is read as one (wrong) host and the HTTP
+            # index gets ignored. The HTTPS mirrors need no trusted host.
+            case "$candidate" in
+                http://cache-service.*)
+                    export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local"
+                    ;;
+                *)
+                    unset PIP_TRUSTED_HOST
+                    ;;
+            esac
+            echo "pip index: $PIP_INDEX_URL"
+            return
+        fi
+        echo "pip index candidate unreachable, skipping: $candidate" >&2
+    done
+    export PIP_INDEX_URL="https://mirrors.aliyun.com/pypi/simple"
+    echo "pip index: $PIP_INDEX_URL (fallback)"
+}
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$HERE/.." && pwd)"
@@ -34,7 +82,7 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
 # Versions pinned to the stack this project is verified against:
 #   CANN 9.2.0 (container image) / torch 2.15.0 / torch_npu 2.15.0.dev20261116
-#   triton-ascend 3.6.0+dev20261112 (Ascend fork of the triton 3.6 baseline)
+#   triton-ascend 3.6.0+dev20261117 (Ascend fork of the triton 3.6 baseline)
 #
 # torch_npu and triton-ascend come from Ascend's *nightly* channel: torchtitan
 # v0.4.0 needs torch >= 2.15 (torch.distributed.pipelining's
@@ -42,9 +90,15 @@ GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 # MixedPrecisionPolicy(param_dtype_override_fn=...)), and the latest published
 # torch_npu is 2.14.0, which pins torch==2.14.0.*.  The nightly channel is
 # the only source of a torch_npu that matches torch 2.15.
+#
+# The nightly channel rotates its builds: the triton-ascend build pinned
+# here (dev20261112) was taken down on 2026-12-18, and the install then
+# failed on every pool with "Could not find a version that satisfies the
+# requirement triton-ascend==3.6.0+dev20261112".  dev20261117 is the
+# oldest build still published (one day after the pinned torch_npu build).
 TORCH_VERSION="2.15.0"
 TORCH_NPU_VERSION="2.15.0.dev20261116"
-TRITON_ASCEND_VERSION="3.6.0+dev20261112"
+TRITON_ASCEND_VERSION="3.6.0+dev20261117"
 MODELSCOPE_VERSION="1.40.2"
 
 # aliyun hosts the aarch64 torch CPU wheels under pytorch-wheels/cpu.
@@ -63,6 +117,7 @@ setup_torchtitan() {
     echo "== setup: torchtitan profile =="
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
+    select_pip_index
     python -m pip install -U pip setuptools wheel
 
     # torch + torch_npu (aarch64 wheels).
@@ -101,6 +156,13 @@ setup_torchtitan() {
     REQUIREMENTS_FILE="$GITHUB_WORKSPACE/torchtitan-requirements.txt"
     grep -v '^attn-gym' "$TARGET_ROOT/requirements.txt" > "$REQUIREMENTS_FILE"
     python -m pip install -r "$REQUIREMENTS_FILE"
+    # tokenizers 1.0 dropped Tokenizer.token_to_id, which torchtitan's
+    # tokenizer component still calls (components/tokenizer.py:318), and the
+    # upstream requirement only says ">= 0.15.0" -- so pip resolves to 1.0.0
+    # and every recipe dies with "AttributeError: 'tokenizers.Tokenizer'
+    # object has no attribute 'token_to_id'".  0.23.3 is the newest build
+    # that still has the method.
+    python -m pip install "tokenizers<1.0"
     python -m pip install --no-deps -e "$TARGET_ROOT"
 
     # Tokenizer assets for the size-tier recipes (qwen3_0_6b): those configs
