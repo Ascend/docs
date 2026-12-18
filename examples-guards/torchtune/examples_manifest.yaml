@@ -1,4 +1,7 @@
 version: 1
+# A3 看护：每条 supported 都带 a3_runner / a3_image，引擎据此派生 run-example-a3 矩阵。
+# 卡数映射沿用其他项目惯例：a2-1 → fed-2。
+# npu_devices 把可见卡数钉死：A3 的 fed-2 runner 往容器里放 2 张卡，a2-1 只有 1 张。
 scan:
   root: recipes
   include_extensions: ['.py']
@@ -9,6 +12,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/qwen2_5/0.5B_lora_single_device.yaml  # 完整相对路径（cwd=target root）；OmegaConf 不补 .yaml 后缀
       - tokenizer.path=${TT_MODEL_PATH}/vocab.json  # upstream 默认 /tmp/Qwen2.5-0.5B-Instruct/vocab.json；TT_MODEL_PATH 来自 hub_cache.py 解析的 HF hub cache（cache hit / HF-first / ModelScope fallback）
@@ -27,6 +33,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/qwen2_5/0.5B_full_single_device.yaml
       - tokenizer.path=${TT_MODEL_PATH}/vocab.json
@@ -45,6 +54,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/qwen2_5/0.5B_lora_single_device.yaml  # 复用 LoRA SFT 配置（DPO 在 cfg 层级覆盖 loss/dataset）
       - tokenizer.path=${TT_MODEL_PATH}/vocab.json
@@ -65,6 +77,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/generation.yaml  # upstream generation 配置：默认 model=llama2_7b
       - model._component_=torchtune.models.qwen2_5.qwen2_5_0_5b  # 覆盖为 Qwen2.5-0.5B base
@@ -98,6 +113,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/quantization.yaml  # upstream quantize 配置：默认 Int8DynActInt4WeightQuantizer + Llama2 7B
       - model._component_=torchtune.models.qwen2_5.qwen2_5_0_5b  # 覆盖为 Qwen2.5-0.5B base（quantize.py 只消费 model/quantizer/checkpointer/device/dtype/seed，无 tokenizer 字段）
@@ -138,6 +156,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/qwen2_5/evaluation.yaml  # 默认已是 qwen2_5_0_5b / qwen2_5_tokenizer / [model.safetensors] / QWEN2，无需重复覆盖
       - tokenizer.path=${TT_MODEL_PATH}/vocab.json
@@ -166,6 +187,9 @@ supported:
     profile: torchtune_single
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/qwen2/1.5_to_0.5B_KD_lora_single_device.yaml  # upstream KD yaml，overlay 改 qwen2→qwen2_5
       - tokenizer.path=${TT_MODEL_PATH}/vocab.json  # upstream 默认 /tmp/Qwen2-0.5B-Instruct/vocab.json；TT_MODEL_PATH 来自 hub_cache.py 解析的 HF hub cache
@@ -200,6 +224,9 @@ supported:
     profile: torchtune_distributed
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --config recipes/configs/qwen2_5/0.5B_full_single_device.yaml
       - tokenizer.path=${TT_MODEL_PATH}/vocab.json

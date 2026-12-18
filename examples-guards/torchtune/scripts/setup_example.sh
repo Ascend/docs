@@ -33,11 +33,72 @@ pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
+# 探测 URL 是否有响应；TLS 信任问题算可达（那是本机证书问题，不是网络问题）。
+url_reachable() {
+  python - "$1" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+# pip 源按顺序探测：集群内缓存（8 MB/s）→ 华为云 → 阿里云 → 清华。
+# 公网出口只有 ~250 kB/s，A3 池子上装依赖就要十几分钟。
 select_pip_index() {
-  # The in-cluster pip cache was decommissioned; use the public mirror.
-  export PIP_INDEX_URL="${FALLBACK_PIP_INDEX:-${ALIYUN_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple}}"
+  local candidate
+  for candidate in \
+      "http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple" \
+      "https://repo.huaweicloud.com/repository/pypi/simple" \
+      "${ALIYUN_PIP_INDEX}" \
+      "https://pypi.tuna.tsinghua.edu.cn/simple"; do
+    if url_reachable "$candidate"; then
+      export PIP_INDEX_URL="$candidate"
+      case "$candidate" in
+        http://cache-service.*)
+          export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local"
+          ;;
+        *)
+          unset PIP_TRUSTED_HOST
+          ;;
+      esac
+      echo "pip index: $PIP_INDEX_URL"
+      return
+    fi
+    echo "pip index candidate unreachable, skipping: $candidate" >&2
+  done
+  export PIP_INDEX_URL="${ALIYUN_PIP_INDEX}"
   unset PIP_TRUSTED_HOST
-  echo "pip index: $PIP_INDEX_URL"
+  echo "pip index: $PIP_INDEX_URL (fallback)"
+}
+
+# A3 池子连不上 huggingface.co（503），改走 hf-mirror.com；镜像不提供 Xet 分片。
+# 写进 GITHUB_ENV，让 run 阶段继承——recipe 自己也会在运行时拉模型/数据集。
+select_hf_endpoint() {
+  local endpoint=https://huggingface.co
+  if ! url_reachable "$endpoint/api/models/Qwen/Qwen2.5-0.5B-Instruct"; then
+    endpoint=https://hf-mirror.com
+  fi
+  export HF_ENDPOINT="$endpoint"
+  echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
+  if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
+    export HF_HUB_DISABLE_XET=1
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
+  fi
+  echo "hugging face endpoint: $HF_ENDPOINT"
 }
 
 # Per-profile torch stack install (torch/torchvision versions are
@@ -260,11 +321,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export PIP_CONSTRAINT="$(cd "$HERE/.." && pwd)/constraints-npu.txt"
 
 # recipes/eleuther_eval.py:311 hard-codes `super().__init__(pretrained="gpt2", ...)`
-# which triggers transformers.AutoConfig.from_pretrained("gpt2"). This runner
-# pool reaches huggingface.co directly, so keep the endpoint explicit: the
-# residual gpt2 config download and hub_cache.py's HuggingFace-first lookup
-# both go straight to huggingface.co, never through hf-mirror.
-export HF_ENDPOINT=https://huggingface.co
+# which triggers transformers.AutoConfig.from_pretrained("gpt2"), and
+# hub_cache.py looks the model up HuggingFace-first: the endpoint has to
+# serve both. A2 池子直连 huggingface.co；A3 池子返回 503，改走 hf-mirror.com。
+select_hf_endpoint
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
