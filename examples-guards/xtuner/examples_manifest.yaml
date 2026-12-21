@@ -1,4 +1,7 @@
 version: 1
+# A3 看护：每条 supported 都带 a3_runner / a3_image，引擎据此派生 run-example-a3 矩阵。
+# 卡数映射沿用其他项目惯例：a2-1 → fed-2。
+# npu_devices 把可见卡数钉死：A3 的 fed-2 runner 往容器里放 2 张卡，a2-1 只有 1 张。
 scan:
   root: examples
   include_extensions: ['.sh', '.py']
@@ -10,6 +13,9 @@ supported:
     profile: xtuner-llm
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     overlay_args:
       - --model_name_or_path ${LLM_MODEL_PATH}        # 必须：不传时脚本拿 None 去加载模型，直接报错；注入 setup 预下载的本地 Qwen2.5-0.5B
       - --dataset_name_or_path tatsu-lab/alpaca       # 必须：不传时报错（dataclass 默认 None → load_dataset(None)）；传 HF id，load_dataset 直连 huggingface.co 自下载进本地缓存，命中即可复用，不再需要 load_dataset shim 或仓内 fixture
@@ -28,6 +34,9 @@ supported:
     profile: xtuner-llm
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     exec: scripts/xtuner_train_demo.sh                 # setup 写的启动器：用 python -m xtuner.tools.train 跑 cfg（直接 python config.py 会因 .map_fn 相对导入报错）
     overlay_args:
       - examples/demo_data/single_turn/config.py        # 必须：train 工具的第一个参数就是 cfg 文件路径，缺了直接报错
@@ -50,6 +59,9 @@ supported:
     profile: xtuner-llm
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     exec: scripts/xtuner_train_demo.sh
     overlay_args:
       - examples/demo_data/multi_turn_1/config.py        # 必须：train 工具的第一个参数就是 cfg 文件路径
@@ -71,6 +83,9 @@ supported:
     profile: xtuner-llm
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     exec: scripts/xtuner_train_demo.sh
     overlay_args:
       - examples/demo_data/multi_turn_2/config.py        # 必须：train 工具的第一个参数就是 cfg 文件路径
@@ -93,6 +108,9 @@ supported:
     profile: xtuner-llm
     runner: linux-aarch64-a2-1
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0'
     exec: scripts/xtuner_train_demo.sh
     overlay_args:
       - examples/demo_data/pretrain/config.py            # 必须：train 工具的第一个参数就是 cfg 文件路径
