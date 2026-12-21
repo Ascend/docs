@@ -70,6 +70,34 @@ except urllib.error.HTTPError:
   echo "pip index: ${PIP_INDEX_URL:-default}"
 }
 
+# A3 池子连不上 huggingface.co（503），改走 hf-mirror.com；镜像不提供 Xet 分片。
+# 写进 GITHUB_ENV，让 run 阶段继承——训练脚本自己也会在运行时拉模型/数据集。
+select_hf_endpoint() {
+  local endpoint=https://huggingface.co
+  if ! python -c "
+import sys
+import urllib.error
+import urllib.request
+url = sys.argv[1] + '/api/models/Qwen/Qwen3-8B'
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except Exception:
+    sys.exit(1)
+" "$endpoint"; then
+    endpoint=https://hf-mirror.com
+  fi
+  export HF_ENDPOINT="$endpoint"
+  echo "HF_ENDPOINT=$HF_ENDPOINT" >> "$GITHUB_ENV"
+  if [[ "$endpoint" == "https://hf-mirror.com" ]]; then
+    export HF_HUB_DISABLE_XET=1
+    echo "HF_HUB_DISABLE_XET=$HF_HUB_DISABLE_XET" >> "$GITHUB_ENV"
+  fi
+  echo "hugging face endpoint: $HF_ENDPOINT"
+}
+
 verify_image_stack() {
   # The image must hold the pinned stack and the NPU must answer. A
   # different image tag fails here, not halfway through a training run.
@@ -152,10 +180,11 @@ print('Megatron-SWIFT environment ready')
 }
 
 prepare_stack() {
-  # The a2 runner label is a mixed pool of Atlas A2 chips; print which chip
-  # and how much HBM this job got, so a failure can be read against it.
+  # The runner pool mixes Atlas A2 and A3 chips; print which chip and how
+  # much HBM this job got, so a failure can be read against it.
   npu-smi info || true
   select_pip_index
+  select_hf_endpoint
   verify_image_stack
   install_ms_swift
 }
