@@ -1,4 +1,7 @@
 version: 1
+# A3 看护：每条 supported 都带 a3_runner / a3_image，引擎据此派生 run-example-a3 矩阵。
+# 卡数映射沿用其他项目惯例：a2-4 → fed-4。
+# npu_devices 把可见卡数钉死：A3 的 fed-4 runner 往容器里放 4 张卡（capture 卡 0、trainer 卡 1）。
 scan:
   # specforge 的 "examples" 形态特殊：训练入口是 specforge CLI（不是各 example
   # 自带 python 脚本），recipe 是 typed YAML，shell wrapper 只是把 CONFIG=
@@ -39,6 +42,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4                # 4 卡 runner：capture 卡 0、trainer 卡 1，卡 2/3 留给 HCCL buffer
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       # 训练规模压到 1 步：recipe 默认 num_epochs=10 / max_steps=10000 / batch_size=2 / accumulation_steps=4
       # → 单 epoch 几十小时；CI 1 步即可验证 producer→mooncake→consumer 链路。
@@ -91,6 +97,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.batch_size=1
@@ -111,6 +120,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     # 2026-09-24 消融实测本条最小集（+log_interval）：recipe 已是 batch_size=1 /
     # nproc_per_node=1，accumulation_steps / report_to 走 schema 默认 1 / none。
     overlay_args:
@@ -126,6 +138,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.batch_size=1  # recipe 默认 4：1 行 fixture + drop_last=True 凑不出 batch，必须压 1
@@ -143,6 +158,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.batch_size=1  # recipe 默认 4：1 行 fixture + drop_last=True 凑不出 batch，必须压 1
@@ -160,6 +178,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.batch_size=1  # recipe 默认 4：1 行 fixture + drop_last=True 凑不出 batch，必须压 1
@@ -177,6 +198,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.accumulation_steps=1  # recipe 默认 512：10 refs 凑不满一个 512 窗口 → 0 步，必须压 1
@@ -210,6 +234,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.batch_size=1
@@ -242,6 +269,9 @@ supported:
     profile: specforge
     runner: linux-aarch64-a2-4
     image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
+    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
+    npu_devices: '0,1,2,3'
     overlay_args:
       - training.max_steps=1
       - training.batch_size=1  # recipe 默认 2：压 1 让 1 行 fixture 稳定凑满窗口
