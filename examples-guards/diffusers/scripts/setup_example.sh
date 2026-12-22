@@ -122,14 +122,14 @@ install_example_stack() {
 }
 
 # download_assets <what>: comma-separated tokens from
-# {sd15, sd15-inpaint, 3d-icon, cogvideo, cogvideo-dataset, sana-sprint}. Each
+# {sd15, sd15-inpaint, sdxl, 3d-icon, cogvideo, cogvideo-dataset}. Each
 # token exports a path to GITHUB_ENV under the name overlay_args reference:
 #   sd15         -> SD15_MODEL_PATH     (AI-ModelScope/stable-diffusion-v1-5)
 #   sd15-inpaint -> SD15_INPAINT_PATH   (AI-ModelScope/stable-diffusion-inpainting)
-#   3d-icon      -> THREE_D_ICON_PATH   (HF linoyts/3d_icon)
+#   3d-icon      -> THREE_D_ICON_PATH   (HuggingFace linoyts/3d_icon)
 #   cogvideo     -> COGVIDEOX_MODEL_PATH + COGVIDEOX_DATASET_DIR
 #   cogvideo-dataset -> COGVIDEOX_DATASET_DIR
-#   sana-sprint  -> SANA_SPRINT_TEACHER_PATH (HF)
+#   sdxl         -> SDXL_MODEL_PATH     (AI-ModelScope/stable-diffusion-xl-base-1.0，仅 fp16 权重)
 download_assets() {
   DIFFUSERS_DOWNLOAD="$1" python - <<'PY'
 import os
@@ -164,12 +164,15 @@ def export(name: str, path: str) -> None:
 def corrupt_weights(root: Path) -> list[Path]:
     # snapshot_download trusts files that already exist, so a truncated one is
     # never re-fetched on its own: detect and delete the bad files here so the
-    # retry loop re-downloads them.
+    # retry loop re-downloads them (appended JSON is repaired in place).
     #   * .safetensors -> safe_open fails on a half-written header
     #     ("incomplete metadata, file not fully covered");
     #   * .bin -> diffusers' .bin checkpoints are torch zip archives, so a
     #     truncated file is no longer a readable zip (stable-diffusion-inpainting
-    #     ships .bin only, and a partial download broke `from_pretrained`).
+    #     ships .bin only, and a partial download broke `from_pretrained`);
+    #   * .json -> a truncated or appended config breaks from_pretrained
+    #     ("Extra data" / JSONDecodeError).
+    import json
     import zipfile
 
     from safetensors import safe_open
@@ -191,6 +194,27 @@ def corrupt_weights(root: Path) -> list[Path]:
             pass
         print(f"corrupt {path}: zip archive is unreadable or has bad entries", flush=True)
         bad.append(path)
+    for path in sorted(root.rglob("*.json")):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            if not text.strip():
+                continue
+            json.loads(text)
+        except json.JSONDecodeError as exc:
+            if exc.msg == "Extra data":
+                try:
+                    value, _ = json.JSONDecoder().raw_decode(text.lstrip())
+                    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+                    print(f"repaired {path}: stripped trailing data", flush=True)
+                    continue
+                except Exception as repair_exc:  # noqa: BLE001
+                    print(f"corrupt {path}: {repair_exc}", flush=True)
+            else:
+                print(f"corrupt {path}: {exc}", flush=True)
+            bad.append(path)
+        except Exception as exc:  # noqa: BLE001
+            print(f"corrupt {path}: {exc}", flush=True)
+            bad.append(path)
     return bad
 
 
@@ -214,6 +238,8 @@ def snapshot(name: str, ms_id: str, **kwargs) -> None:
 
 
 def hf_snapshot(repo_id: str, **kwargs) -> str:
+    import time
+
     from huggingface_hub import snapshot_download as hf_snapshot_download
 
     last: Exception | None = None
@@ -223,6 +249,10 @@ def hf_snapshot(repo_id: str, **kwargs) -> str:
         except Exception as exc:  # noqa: BLE001 - retry, then report
             last = exc
             print(f"retry {attempt}/{DOWNLOAD_ATTEMPTS} {repo_id}: {type(exc).__name__}: {exc}", flush=True)
+            # Hub API answers HTTP 429 with a short Retry-After (window ~300s);
+            # back off instead of hammering the same window.
+            if attempt < DOWNLOAD_ATTEMPTS:
+                time.sleep(20 * attempt)
     raise last
 
 
@@ -246,6 +276,52 @@ if "sd15" in WANT:
         # .bin is kept: some mirrors ship that component as .bin only.
         ignore_file_pattern=["*.fp16.*", "unet/*.bin", "vae/*.bin", "text_encoder/*.bin"],
     )
+
+# SDXL base（SDXL 条目都传 --variant fp16）：只取 fp16 权重 + 配置，
+# 跳过 fp32 重复与顶层单文件 checkpoint（~16GB）。
+# 校验 4 个 fp16 权重存在且可读，避免 ModelScope 下载校验失败/缺失；
+# 不满足则回退导出 HF id（stabilityai/stable-diffusion-xl-base-1.0）。
+if "sdxl" in WANT:
+    sx_required = [
+        "model_index.json",
+        "text_encoder/model.fp16.safetensors",
+        "text_encoder_2/model.fp16.safetensors",
+        "unet/diffusion_pytorch_model.fp16.safetensors",
+        "vae/diffusion_pytorch_model.fp16.safetensors",
+    ]
+    sx_ok = False
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            sx_local = Path(
+                snapshot_download(
+                    "AI-ModelScope/stable-diffusion-xl-base-1.0",
+                    cache_dir=str(MODEL_CACHE),
+                    allow_file_pattern=[
+                        "model_index.json",
+                        "scheduler/*",
+                        "tokenizer/*", "tokenizer_2/*",
+                        "text_encoder/config.json", "text_encoder/model.fp16.safetensors",
+                        "text_encoder_2/config.json", "text_encoder_2/model.fp16.safetensors",
+                        "unet/config.json", "unet/diffusion_pytorch_model.fp16.safetensors",
+                        "vae/config.json", "vae/diffusion_pytorch_model.fp16.safetensors",
+                    ],
+                )
+            )
+            missing = [p for p in sx_required if not (sx_local / p).is_file()]
+            bad = corrupt_weights(sx_local)
+            for path in bad:
+                path.unlink()
+            if missing or bad:
+                raise RuntimeError(f"missing={missing} corrupt={len(bad)}")
+            export("SDXL_MODEL_PATH", str(sx_local))
+            sx_ok = True
+            break
+        except Exception as exc:  # noqa: BLE001
+            print(f"retry {attempt}/{DOWNLOAD_ATTEMPTS} SDXL: {type(exc).__name__}: {exc}", flush=True)
+    if not sx_ok:
+        print("SDXL pre-download unusable; SDXL_MODEL_PATH falls back to the HF hub id", flush=True)
+        export("SDXL_MODEL_PATH", "stabilityai/stable-diffusion-xl-base-1.0")
+
 
 # SD 1.5 inpainting (9-channel unet: 4 latent + 4 masked-latent + 1 mask).
 # Only entries that train an inpainting unet need it. Same component-only
@@ -326,23 +402,6 @@ if "3d-icon" in WANT:
         failures.append(f"linoyts/3d_icon: {type(exc).__name__}: {exc}")
         print(f"FAIL linoyts/3d_icon: {exc}", flush=True)
 
-# sana-sprint: the SANA-Sprint teacher model for research_projects/sana. The
-# script reads <path>/transformer/diffusion_pytorch_model.safetensors directly
-# (load_file, not from_pretrained), so --pretrained_model_name_or_path must be
-# a LOCAL directory; pre-download it here.
-if "sana-sprint" in WANT:
-    try:
-        dest = WORKSPACE / "sana_sprint_teacher"
-        dest.mkdir(parents=True, exist_ok=True)
-        hf_snapshot(
-            "Efficient-Large-Model/SANA_Sprint_1.6B_1024px_teacher_diffusers",
-            local_dir=str(dest),
-        )
-        export("SANA_SPRINT_TEACHER_PATH", str(dest))
-    except Exception as exc:  # noqa: BLE001
-        failures.append(f"SANA_Sprint_1.6B: {type(exc).__name__}: {exc}")
-        print(f"FAIL SANA_Sprint_1.6B: {exc}", flush=True)
-
 if exports:
     with open(ENV_FILE, "a", encoding="utf-8") as handle:
         for key, value in exports.items():
@@ -400,9 +459,11 @@ declare -A PROFILE_ASSETS=(
   [diffusers-lcm]="sd15"
   [diffusers-cogvideo]="cogvideo"
   [diffusers-cogvideo-i2v]="cogvideo-dataset"
-  [diffusers-sana]="sana-sprint"
   [diffusers-multi-subject-inpaint]="sd15-inpaint"
   [diffusers-realfill]="sd15-inpaint"
+  [diffusers-sdxl-full]="sdxl"
+  [diffusers-t2i-adapter]="sdxl"
+  [diffusers-sdxl]="sdxl"
 )
 
 # fusing/fill50k is a script-based dataset, so the controlnet examples need it.
@@ -606,49 +667,30 @@ print(f"prepared {num_samples}-sample orpo webdataset shard at {tar_path}", flus
 PY
 }
 
-# sana (sprint distill): teacher from ModelScope/HuggingFace, plus a local parquet
-# fixture. The script's __getitem__ does Image.open(io.BytesIO(item["image"])),
-# and the upstream dataset's image column is auto-decoded to PIL by datasets
-# (TypeError). A hand-built parquet keeps "image" as plain binary so datasets
-# returns bytes. Columns must be exactly llava (str) + image (bytes).
-setup_diffusers_sana() {
+# llada2: pre-warm the datasets cache for Salesforce/wikitext (wikitext-2-raw-v1).
+# The run step then loads from cache even if a live hub lookup fails transiently
+# (datasets would otherwise fall back to an older cached config name and abort).
+setup_diffusers_llada2() {
   python3 - <<'PY'
-import io
-import os
+import time
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-from PIL import Image, ImageDraw
+from datasets import load_dataset
 
-num_samples = 64
-size = 512
-root = os.path.join(os.environ["GITHUB_WORKSPACE"], "sana_fixture")
-os.makedirs(root, exist_ok=True)
-path = os.path.join(root, "sana_train.parquet")
-
-prompts = []
-images = []
-for i in range(num_samples):
-    image = Image.new("RGB", (size, size), (60 + i % 180, 120, 160))
-    draw = ImageDraw.Draw(image)
-    draw.rectangle([64, 64, size - 64, size - 64], outline=(240, 240, 240), width=6)
-    buf = io.BytesIO()
-    image.save(buf, format="JPEG")
-    images.append(buf.getvalue())
-    prompts.append(f"a synthetic line drawing scene {i}")
-
-table = pa.table(
-    {
-        "llava": pa.array(prompts, type=pa.string()),
-        "image": pa.array(images, type=pa.binary()),
-    }
-)
-pq.write_table(table, path)
-with open(os.environ["GITHUB_ENV"], "a") as fh:
-    fh.write(f"SANA_FIXTURE_PARQUET={path}\n")
-print(f"prepared {num_samples}-sample sana fixture parquet at {path}", flush=True)
+last = None
+for attempt in range(1, 4):
+    try:
+        load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1")
+        print("llada2: Salesforce/wikitext wikitext-2-raw-v1 cached", flush=True)
+        break
+    except Exception as exc:  # noqa: BLE001
+        last = exc
+        print(f"retry {attempt}/3 Salesforce/wikitext: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(20 * attempt)
+else:
+    print(f"llada2 pre-warm failed (run step may still resolve from hub): {last}", flush=True)
 PY
 }
+
 
 setup_diffusers_multi_subject_inpaint() {
   # multi_subject_dreambooth_inpainting 的 Dataset 用 load_dataset(path) 读本地
@@ -656,6 +698,8 @@ setup_diffusers_multi_subject_inpaint() {
   # 名字含 "mask" 的列。所以仿 Hub 数据集的落盘布局：平铺的
   # train-*.parquet / test-*.parquet，load_dataset 按扩展名推断 parquet builder、
   # 按文件名推断 split，features（Image）存在 schema metadata 里，读回即 PIL。
+  # 合成两个主体数据集（fixture / fixture2，prompt 与掩码区域不同），给
+  # --instance_data_dir 传两个路径走多主体路径。
   # 模型必须是 9 通道的 inpainting 版（不是基础版 SD1.5），由 PROFILE_ASSETS
   # 表预下。
   python3 - <<'PY'
@@ -668,27 +712,30 @@ from PIL import ImageDraw
 
 size = 512
 num_samples = 4
-prompts = [f"a photo of sks dog in scene {i}" for i in range(num_samples)]
-images = []
-masks = []
-for i in range(num_samples):
-    image = PILImage.new("RGB", (size, size), (60 + i % 180, 120, 160))
-    ImageDraw.Draw(image).rectangle([64, 64, size - 64, size - 64], outline=(240, 240, 240), width=6)
-    images.append(image)
-    mask = PILImage.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rectangle([64, 64, size - 64, size - 64], fill=255)
-    masks.append(mask)
-
 features = Features({"image": Image(), "prompt": Value("string"), "mask": Image()})
-split = Dataset.from_dict({"image": images, "prompt": prompts, "mask": masks}, features=features)
-
-root = Path(os.environ["GITHUB_WORKSPACE"]) / "multi_subject_inpaint_fixture"
-root.mkdir(parents=True, exist_ok=True)
-split.to_parquet(str(root / "train-00000-of-00001.parquet"))
-split.to_parquet(str(root / "test-00000-of-00001.parquet"))
-with open(os.environ["GITHUB_ENV"], "a") as fh:
-    fh.write(f"MULTI_SUBJECT_INPAINT_DATASET={root}\n")
-print(f"prepared multi-subject inpainting fixture (train+test parquet) at {root}", flush=True)
+subjects = [
+    ("multi_subject_inpaint_fixture", "MULTI_SUBJECT_INPAINT_DATASET", "a photo of sks dog in scene", 60, [64, 64, size - 64, size - 64]),
+    ("multi_subject_inpaint_fixture2", "MULTI_SUBJECT_INPAINT_DATASET2", "a photo of a sks cat in scene", 110, [128, 128, size - 128, size - 128]),
+]
+for dirname, env_var, prompt_prefix, base_color, box in subjects:
+    images = []
+    masks = []
+    for i in range(num_samples):
+        image = PILImage.new("RGB", (size, size), (base_color + i % 180, 120, 160))
+        ImageDraw.Draw(image).rectangle(box, outline=(240, 240, 240), width=6)
+        images.append(image)
+        mask = PILImage.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rectangle(box, fill=255)
+        masks.append(mask)
+    prompts = [f"{prompt_prefix} {i}" for i in range(num_samples)]
+    split = Dataset.from_dict({"image": images, "prompt": prompts, "mask": masks}, features=features)
+    root = Path(os.environ["GITHUB_WORKSPACE"]) / dirname
+    root.mkdir(parents=True, exist_ok=True)
+    split.to_parquet(str(root / "train-00000-of-00001.parquet"))
+    split.to_parquet(str(root / "test-00000-of-00001.parquet"))
+    with open(os.environ["GITHUB_ENV"], "a") as fh:
+        fh.write(f"{env_var}={root}\n")
+    print(f"prepared multi-subject inpainting fixture (train+test parquet) at {root}", flush=True)
 PY
 }
 
@@ -734,7 +781,7 @@ setup_diffusers_pixart() {
   # PixArt-alpha/PixArt-XL-2-512x512 在 ModelScope 无镜像，只能走 HuggingFace 直连。
   # 它的 text_encoder 是 T5-XXL：脚本按默认（不带 --variant）加载，只会用 fp32
   # 权重（4 分片 ~19GB），另有一套 fp16 分片（~9GB）用不上——预下时跳过 *.fp16.*
-  # 省掉一半，且只下组件目录（asset/ 里的 README 图/样例文本下载慢、易超时）。
+  # 省掉一半，且只下组件目录（asset/ 里的 README 图/样例文本反复超时）。
   hub_snapshot "PixArt-alpha/PixArt-XL-2-512x512" pixart_model PIXART_MODEL_PATH \
     "model_index.json,scheduler/*,tokenizer/*,text_encoder/*,transformer/*,vae/*" \
     "*.fp16.*,*.bin,*.ckpt"
