@@ -1,222 +1,185 @@
 #!/usr/bin/env bash
-# Run one supported ROLL example from a CI working copy of the target tree.
-# $1 is the manifest entry path (a .yaml config relative to the target
-# root). EXEC names the launchable file relative to the target root.
-# Overlay CLI args come from OVERLAY_ARGS (a JSON array). Never git
-# add/commit/push anything in the target tree.
+# Launch ROLL's own entry points. The upstream process owns all Ray workers.
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <example-relpath>" >&2
-  exit 2
-fi
-
-EXAMPLE_REL="$1"
-TARGET_ROOT="${TARGET_ROOT:?TARGET_ROOT is required}"
-CI_OUTPUT_DIR="${CI_OUTPUT_DIR:?CI_OUTPUT_DIR is required}"
-
-EXAMPLE_PATH="$TARGET_ROOT/$EXAMPLE_REL"
-[[ -e "$EXAMPLE_PATH" ]] || { echo "example config not found: $EXAMPLE_PATH" >&2; exit 1; }
-
-if [[ -z "${EXEC:-}" ]]; then
-  echo "ROLL examples are launched through a start_*_pipeline.py; EXEC is required" >&2
-  exit 2
-fi
-LAUNCH_PATH="$TARGET_ROOT/$EXEC"
-if [[ ! -f "$LAUNCH_PATH" ]]; then
-  echo "launcher not found: $LAUNCH_PATH" >&2
-  exit 1
-fi
-if [[ "$EXAMPLE_REL" != examples/*.yaml ]]; then
-  echo "example path must be an examples/*.yaml config, got: $EXAMPLE_REL" >&2
-  exit 2
-fi
-
-for path in "$EXAMPLE_PATH" "$LAUNCH_PATH"; do
-  case "$(realpath "$path")" in
-    "$(realpath "$TARGET_ROOT")"/*) ;;
-    *)
-      echo "refusing to run a path outside the target checkout: $path" >&2
-      exit 1
-      ;;
-  esac
-done
-
-mkdir -p "$CI_OUTPUT_DIR"
-
-cleanup_ray() {
-  local status=$?
-  echo "cleaning up local Ray cluster (status $status)"
-  ray stop --force >/dev/null 2>&1 || true
-  exit "$status"
+redact() {
+  python -u -c '
+import os, re, sys
+secrets = [v for k, v in os.environ.items()
+           if len(v) >= 8 and re.search(r"(TOKEN|PASSWORD|SECRET|API_KEY|ACCESS_KEY)$", k, re.I)]
+for line in sys.stdin:
+    for value in secrets:
+        line = line.replace(value, "***")
+    line = re.sub(r"(https?://)[^/\s@]+@", r"\1***@", line)
+    line = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?***", line)
+    line = re.sub(r"(?i)(authorization[:=]\s*(?:bearer|basic)?\s*)\S+", r"\1***", line)
+    line = re.sub(r"""(?i)((?:api_key|access_key|password|token|secret)["\x27]?\s*[:=]\s*["\x27]?)[^"\x27\s,}]+""",
+                  r"\1***", line)
+    sys.stdout.write(line)
+'
 }
-trap cleanup_ray EXIT
 
-# Vendor CANN/ATB env scripts assume a login shell and reference optional
-# variables (e.g. $ZSH_VERSION) without ${VAR:-} guards. Under this
-# project's `set -u` they die with "unbound variable"; relax strict mode
-# only while sourcing vendor code, then restore it.
-source_vendor_env() {
-  local vendor_file="$1"
-  if [[ ! -f "$vendor_file" ]]; then
-    echo "vendor env script not found, skipping: $vendor_file"
-    return 0
+source_cann() {
+  local file
+  for file in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+    if [[ -f "$file" ]]; then
+      # Vendor scripts read optional environment variables.
+      set +u
+      # shellcheck disable=SC1090
+      source "$file"
+      set -euo pipefail
+    fi
+  done
+}
+
+finish() {
+  local rc=$? file
+  trap - EXIT
+  set +e
+  if [[ -n "${ray_started:-}" ]]; then
+    timeout --kill-after=10s 90s ray stop --force 2>&1 | redact
   fi
-  set +eu
-  # shellcheck disable=SC1090
-  source "$vendor_file"
-  set -eu
+  if (( rc != 0 )); then
+    echo "::error::ROLL $PROFILE failed during $stage (exit $rc)"
+    # Driver output is streamed. Include child processes and all ranks, even
+    # when a worker fails before creating its normal ROLL log file.
+    while IFS= read -r -d '' file; do
+      echo "::group::$file"
+      redact < "$file"
+      echo "::endgroup::"
+    done < <(find "$ROLL_WORK/logs" "$ROLL_WORK/output" "$ROLL_WORK/ray/session_latest/logs" \
+      -type f \( -name '*.log' -o -name '*.out' -o -name '*.err' \) -size +0c -print0 2>/dev/null)
+  fi
+  if [[ -n "${orsta_alias:-}" && -L "$orsta_alias" && "$(readlink "$orsta_alias")" == "$ROLL_WORK/data/train" ]]; then
+    unlink "$orsta_alias"
+  fi
+  echo "[${SECONDS}s] $PROFILE exit $rc"
+  exit "$rc"
 }
 
-source_vendor_env /usr/local/Ascend/ascend-toolkit/set_env.sh
-source_vendor_env /usr/local/Ascend/nnal/atb/set_env.sh
+launch() {
+  local remaining=$((ROLL_DEADLINE - EPOCHSECONDS))
+  if (( remaining < 1 )); then
+    echo "setup exhausted this job's time budget" >&2
+    return 124
+  fi
+  echo "[${SECONDS}s] $* (timeout ${remaining}s)"
+  stage=upstream
+  ray_started=1
+  timeout --kill-after=90s "$remaining" "$@" 2>&1 | redact
+}
 
-# vLLM-Ascend's CaMemAllocator asserts when
-# PYTORCH_NPU_ALLOC_CONF=expandable_segments:True (v0.3.0 camem.py,
-# tracked upstream at pytorch#147851).  ROLL clears it for vLLM workers,
-# but the EngineCore child inherits the job-level value exported during
-# setup, so clear it for every profile: vLLM requires the empty value,
-# and the one-step FSDP2 smokes do not depend on expandable segments.
-unset PYTORCH_NPU_ALLOC_CONF
+run_vl_distill_fsdp() {
+  launch python examples/start_distill_vl_pipeline.py \
+    --config_path distill/off_policy/vlm --config_name distill_vl_fsdp2
+}
 
-# Single-node Ray contract for the thin engine. ROLL starts Ray itself and
-# derives HCCL ranks from the per-worker ASCEND_RT_VISIBLE_DEVICES.  The
-# domestic CANN base image does not pre-set that variable the way the
-# upstream quay image does, so pin device 0 before Ray starts; setup
-# already exported the multi-card list for train/rlvr profiles, so only
-# fill the single-card default when nothing was injected.
-# RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 follows the v0.3.0
-# Ascend env guide to keep Ray from rewriting the visibility list.
-export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
-export RANK=0
-export WORLD_SIZE=1
-export MASTER_ADDR=127.0.0.1
-export MASTER_PORT=6379
-export DASHBOARD_PORT=8265
-export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
-export RAY_DEDUP_LOGS=0
-export PYTHONPATH="$TARGET_ROOT:${PYTHONPATH:-}"
-export MODEL_DOWNLOAD_TYPE="${MODEL_DOWNLOAD_TYPE:-MODELSCOPE}"
-export USE_MODELSCOPE="1"
-export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-export HF_HUB_DISABLE_XET="1"
-export TQDM_MININTERVAL="15"
+run_webshop_amd() {
+  launch python examples/start_agentic_pipeline.py \
+    --config_path qwen2.5-7B-agentic_megatron --config_name agentic_val_webshop_amd
+}
 
-echo "=== diagnostics ==="
-df -h /dev/shm
-nproc
-python - <<'PY'
-import os, sys, pathlib
-import torch, torch_npu
-import roll
-target = pathlib.Path(os.environ["TARGET_ROOT"]).resolve()
-source = pathlib.Path(roll.__path__[0]).resolve()
-print("roll import path:", source)
-print("NPU available:", torch.npu.is_available(), "devices:", torch.npu.device_count())
-PY
+run_qwen25_eval() {
+  launch bash examples/qwen2.5-7B-rlvr_megatron/run_rlvr_rollout_pipeline.sh
+}
 
-run_config_adapter() {
-  python - "$@" <<'PY'
-"""用 manifest 中的 Hydra 覆盖参数生成配置，再运行原始 ROLL launcher。"""
-from __future__ import annotations
+run_vl_offload() {
+  # This YAML names absolute paths and has no max_steps override. Keep both
+  # the documented inputs and training duration. Never replace a mounted path.
+  local path=/data/oss_bucket_0/pumpkin/data/train
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    # Only create the launch-time alias on the container's own filesystem.
+    # An existing shared /data mount must already contain the inputs.
+    local parent
+    parent=$(dirname "$path")
+    while [[ ! -e "$parent" ]]; do parent=$(dirname "$parent"); done
+    if [[ "$(stat -Lc %d "$parent")" != "$(stat -Lc %d /)" ]]; then
+      echo "cannot create an alias on a separate data mount, please preload $path" >&2
+      return 2
+    fi
+    mkdir -p "$(dirname "$path")"
+    ln -sT "$ROLL_WORK/data/train" "$path"
+    orsta_alias=$path
+  fi
+  [[ "$path" -ef "$ROLL_WORK/data/train" ]] || {
+    echo "unexpected existing input at $path" >&2
+    return 2
+  }
+  launch python examples/start_rlvr_vl_pipeline.py \
+    --config_path qwen2_5-vl-3B-rlvr_fsdp2 --config_name rlvr_fsdp2_offload
+}
 
-import argparse
-import json
+run_qwen35_sft() {
+  launch python examples/start_sft_pipeline.py \
+    --config_path qwen3.5-35BA3-sft_fsdp2 --config_name sft_config
+}
+
+run_qwen35_sft_ep() {
+  launch python examples/start_sft_pipeline.py \
+    --config_path qwen3.5-35BA3-sft_fsdp2 --config_name sft_config_ep
+}
+
+# DMD accepts Hydra overrides. Six steps include generator updates at
+# steps 0 and 5, the original critic schedule and the final checkpoint.
+run_wan_dmd() {
+  launch bash examples/wan2_1-1.3B_dmd/run_dmd_pipeline.sh max_steps=6
+}
+
+run_wan_gan() {
+  launch python examples/start_dmd_pipeline.py \
+    --config_path wan2_1-1.3B_dmd --config_name dmd_gan_config max_steps=6
+}
+
+run_wan_self_forcing() {
+  launch python examples/start_dmd_pipeline.py \
+    --config_path wan2_1-1.3B_dmd --config_name dmd_self_forcing_config max_steps=6
+}
+
+main() {
+  : "${ROLL_WORK:?}" "${ROLL_COMMIT:?}" "${ROLL_PROFILE:?}" "${ROLL_CARDS:?}" "${ROLL_DEADLINE:?}"
+  local path=${1:?missing ROLL example path}
+  PROFILE=${PROFILE:-$ROLL_PROFILE}
+  [[ $# == 1 && "$path" == "$ROLL_EXAMPLE" && "$PROFILE" == "$ROLL_PROFILE" &&
+     -f "$ROLL_WORK/$path" && "$(git -C "$TARGET_ROOT" rev-parse HEAD)" == "$ROLL_COMMIT" ]] || {
+    echo "example, profile or checkout changed since setup" >&2
+    return 2
+  }
+  cd "$ROLL_WORK"
+  stage=environment
+  trap finish EXIT
+  source_cann
+  export WORLD_SIZE=1 RANK=0 MASTER_ADDR=127.0.0.1 MASTER_PORT=6379 DASHBOARD_PORT=8265
+  export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 MODEL_DOWNLOAD_TYPE=HUGGINGFACE_HUB
+  export RAY_DEDUP_LOGS=0 TOKENIZERS_PARALLELISM=false
+  echo "[$PROFILE] $path @ $ROLL_COMMIT, $ROLL_CARDS NPUs"
+  python - <<'PY'
 import os
 from pathlib import Path
-import subprocess
-import shlex
-import sys
-import tempfile
+import torch
+import torch_npu
+import roll
+from roll.platforms import current_platform
 
-from hydra import compose, initialize_config_dir
-from omegaconf import OmegaConf
-
-
-def expand_overlay(raw: str) -> list[str]:
-    if not raw.strip():
-        return []
-    items = json.loads(raw)
-    if items in (None, ''):
-        return []
-    if not isinstance(items, list):
-        raise ValueError('OVERLAY_ARGS must be a JSON array')
-    tokens = []
-    for item in items:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError('OVERLAY_ARGS items must be non-empty strings')
-        # 保留 Hydra 引号、列表和插值；普通 --参数允许写成一个 manifest 条目。
-        if not item.startswith('--') and (item.startswith('~') or '=' in item):
-            tokens.append(item)
-        else:
-            tokens.extend(shlex.split(os.path.expandvars(item), posix=True))
-    return tokens
-
-
-def compose_config(target_root: Path, config_path: str, config_name: str,
-                   overrides: list[str]):
-    examples = (target_root / 'examples').resolve()
-    directory = (examples / config_path).resolve()
-    directory.relative_to(examples)
-    if not directory.is_dir():
-        raise ValueError(f'upstream config directory not found: {directory}')
-    if '/' in config_name or '\\' in config_name:
-        raise ValueError('config_name must be a file name without a directory')
-    with initialize_config_dir(config_dir=str(directory), version_base='1.1'):
-        return compose(config_name=config_name, overrides=overrides)
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--launcher', required=True)
-    parser.add_argument('--config_path', required=True)
-    parser.add_argument('--config_name', required=True)
-    args, overrides = parser.parse_known_args(argv)
-    for item in overrides:
-        if item.startswith('-') or not (item.startswith('~') or '=' in item):
-            parser.error(f'expected a Hydra key=value override, got: {item}')
-    target = Path(os.environ['TARGET_ROOT']).resolve()
-    launcher = (target / args.launcher).resolve()
-    launcher.relative_to(target / 'examples')
-    if not launcher.is_file():
-        parser.error(f'launcher not found: {launcher}')
-    config = compose_config(target, args.config_path, args.config_name, overrides)
-    # 先解析环境变量和上游 defaults 引用，原始配置与源码均保持不变。
-    text = OmegaConf.to_yaml(config, resolve=True)
-    output = Path(os.environ['CI_OUTPUT_DIR'])
-    output.mkdir(parents=True, exist_ok=True)
-    (output / 'resolved_config.yaml').write_text(text, encoding='utf-8')
-    # release launcher 的 initialize() 只接受相对自身的配置目录。
-    with tempfile.TemporaryDirectory(prefix='.ci-roll-', dir=target / 'examples') as tmp:
-        config_file = Path(tmp) / 'ci.yaml'
-        config_file.write_text(text, encoding='utf-8')
-        print(f'upstream config: {args.config_path}/{args.config_name}.yaml', flush=True)
-        print(f'resolved CI config: {output / "resolved_config.yaml"}', flush=True)
-        return subprocess.run(
-            [sys.executable, str(launcher), '--config_path', Path(tmp).name,
-             '--config_name', 'ci'], cwd=target, check=False).returncode
-
-
-if __name__ == '__main__':
-    if sys.argv[1:] == ['--print-overlay']:
-        print(shlex.join(expand_overlay(os.environ.get('OVERLAY_ARGS', ''))))
-        raise SystemExit(0)
-    raise SystemExit(main())
+if Path(roll.__file__).resolve().parent != Path(os.environ["TARGET_ROOT"]).resolve() / "roll":
+    raise SystemExit(f"wrong ROLL source: {roll.__file__}")
+if not current_platform.is_npu() or torch.npu.device_count() != int(os.environ["ROLL_CARDS"]):
+    raise SystemExit("the requested Ascend devices are not available")
+print("source", roll.__file__, "backend", current_platform.communication_backend,
+      "devices", [torch.npu.get_device_name(i) for i in range(torch.npu.device_count())])
 PY
+  case "$PROFILE" in
+    vl_distill_fsdp) run_vl_distill_fsdp ;;
+    webshop_amd) run_webshop_amd ;;
+    qwen25_eval) run_qwen25_eval ;;
+    vl_offload) run_vl_offload ;;
+    qwen35_sft) run_qwen35_sft ;;
+    qwen35_sft_ep) run_qwen35_sft_ep ;;
+    wan_dmd) run_wan_dmd ;;
+    wan_gan) run_wan_gan ;;
+    wan_self_forcing) run_wan_self_forcing ;;
+    *) echo "unknown ROLL profile: $PROFILE" >&2; return 2 ;;
+  esac
 }
 
-expand_overlay() {
-  run_config_adapter --print-overlay
-}
-
-eval "EXTRA_ARGS=( $(expand_overlay) )"
-
-echo "running $LAUNCH_PATH with ${#EXTRA_ARGS[@]} overlay args"
-if ((${#EXTRA_ARGS[@]})); then
-  printf 'overlay arg: %q
-' "${EXTRA_ARGS[@]}"
-fi
-
-cd "$TARGET_ROOT"
-run_config_adapter \
-  --launcher "$EXEC" "${EXTRA_ARGS[@]}"
+main "$@" > >(redact) 2>&1
+wait
