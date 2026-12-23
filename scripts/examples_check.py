@@ -21,7 +21,7 @@ FETCH_RETRY_WAIT_SECONDS = 10
 INTER_PROJECT_PAUSE_SECONDS = 0.5
 HTTP_TIMEOUT_SECONDS = 60
 CLONE_TIMEOUT_SECONDS = 300
-MISSING_ANNOTATION_LIMIT = 20
+ANNOTATION_LIMIT = 20
 
 
 class FatalError(Exception):
@@ -206,17 +206,18 @@ def load_manifest(path: Path) -> dict:
     if not isinstance(supported, list):
         raise ConfigError('supported must be a list')
     seen_supported: set[str] = set()
-    unique_supported_count = 0
+    self_examples_count = 0
     sup_upstream_paths: list[str] = []
     recorded: list[str] = []
     for entry in supported:
         if not isinstance(entry, dict):
             raise ConfigError('supported entries must be mappings')
         fingerprint = json.dumps(entry, sort_keys=True, ensure_ascii=False, default=str)
-        if fingerprint not in seen_supported:
-            seen_supported.add(fingerprint)
-            unique_supported_count += 1
+        if fingerprint in seen_supported:
+            continue
+        seen_supported.add(fingerprint)
         if entry.get('source', 'upstream') == 'project':
+            self_examples_count += 1
             continue
         path_value = entry.get('path')
         if not isinstance(path_value, str) or not path_value.strip():
@@ -255,7 +256,8 @@ def load_manifest(path: Path) -> dict:
     return {
         'scan_config': config,
         'recorded': unique_recorded,
-        'supported_count': unique_supported_count,
+        'supported_count': len(seen_supported),
+        'self_examples_count': self_examples_count,
         'unsupported_count': len(unsupported),
     }
 
@@ -264,7 +266,7 @@ def load_manifest(path: Path) -> dict:
 # scan replay
 # ---------------------------------------------------------------------------
 
-def scan_units(repo_root: Path, cfg: dict) -> list[str]:
+def scan_units(repo_root: Path, cfg: dict, recorded: list[str]) -> list[str]:
     found: set[str] = set()
     extensions = cfg['include_extensions']
     missing_roots: list[str] = []
@@ -280,12 +282,14 @@ def scan_units(repo_root: Path, cfg: dict) -> list[str]:
         )
     if missing_roots:
         raise ScanRootMissing(f"{', '.join(missing_roots)} not found under {repo_root}")
-    missing = sorted({path for path in cfg['paths'] if not (repo_root / path).is_file()})
-    if missing:
-        raise ScanPathMissing(', '.join(missing))
-    combined = found.union(cfg['paths'])
+    # Let reconciliation report deleted, previously recorded files as unmatched.
+    explicit = {path for path in cfg['paths'] if (repo_root / path).is_file()}
+    invalid = set(cfg['paths']).difference(explicit, recorded)
+    if invalid:
+        raise ScanPathMissing(', '.join(sorted(invalid)))
+    found.update(explicit)
     exclude = cfg['exclude']
-    return sorted(path for path in combined if not covered(path, exclude))
+    return sorted(path for path in found if not covered(path, exclude))
 
 
 def materialize_skeleton(paths: list[str], root: Path) -> None:
@@ -431,6 +435,7 @@ def _empty_project_result(project: str, scan_repo: str,
         'target_ref': '',
         'scanned_count': 0,
         'recorded_count': 0,
+        'self_examples_count': 0,
         'supported_count': 0,
         'unsupported_count': 0,
         'missing_paths': [],
@@ -452,6 +457,10 @@ def check_project(project: str, info: dict, manifest_path: Path,
         result['detail'] = str(exc)
         return result
     recorded = manifest['recorded']
+    result['recorded_count'] = len(recorded)
+    result['self_examples_count'] = manifest['self_examples_count']
+    result['supported_count'] = manifest['supported_count']
+    result['unsupported_count'] = manifest['unsupported_count']
     cfg = manifest['scan_config']
     if not cfg['roots'] and not cfg['paths']:
         units: list[str] = []
@@ -468,7 +477,7 @@ def check_project(project: str, info: dict, manifest_path: Path,
             root = Path(tmp)
             materialize_skeleton(fetched['paths'], root)
             try:
-                units = scan_units(root, cfg)
+                units = scan_units(root, cfg, recorded)
             except ScanRootMissing as exc:
                 result['detail'] = f'scan-root-missing: {exc}'
                 return result
@@ -476,17 +485,12 @@ def check_project(project: str, info: dict, manifest_path: Path,
                 result['detail'] = f'scan-path-missing: {exc}'
                 return result
     result['scanned_count'] = len(units)
-    result['recorded_count'] = len(recorded)
-    result['supported_count'] = manifest['supported_count']
-    result['unsupported_count'] = manifest['unsupported_count']
     outcome = reconcile(units, recorded)
     result['missing_paths'] = outcome['missing']
     result['unmatched_paths'] = outcome['unmatched']
-    if outcome['missing']:
-        result['status'] = 'failed'
-        result['detail'] = f"missing {len(outcome['missing'])} examples"
-    else:
-        result['status'] = 'success'
+    details = [f'{kind} {len(paths)}' for kind, paths in outcome.items() if paths]
+    result['status'] = 'failed' if details else 'success'
+    result['detail'] = ', '.join(details)
     return result
 
 
@@ -503,32 +507,34 @@ def render_summary(result: dict) -> str:
          f"failed {result['summary']['failed']}, "
          f"error {result['summary']['error']}"),
         '',
-        '| project | status | scan_repo@ref | scanned | recorded | supported | unsupported | missing | unmatched | detail |',
+        '| project | status | scan_repo@ref | upstream_examples | self_examples | supported | unsupported | missing | unmatched | detail |',
         '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ]
     for entry in result['projects']:
         ref = entry.get('target_ref') or '–'
+        checked = entry['status'] != 'error'
         detail = str(entry['detail']).replace('|', '\\|').replace('\n', ' ')
         lines.append(
             f"| {entry['project']} | {entry['status']} "
             f"| {entry['scan_repo']}@{ref} "
-            f"| {entry.get('scanned_count', 0)} "
-            f"| {entry.get('recorded_count', 0)} "
+            f"| {entry['scanned_count'] if checked else '–'} "
+            f"| {entry.get('self_examples_count', 0)} "
             f"| {entry.get('supported_count', 0)} "
             f"| {entry.get('unsupported_count', 0)} "
-            f"| {len(entry['missing_paths'])} "
-            f"| {len(entry['unmatched_paths'])} "
+            f"| {len(entry['missing_paths']) if checked else '–'} "
+            f"| {len(entry['unmatched_paths']) if checked else '–'} "
             f'| {detail} |')
     lines.extend([
         '',
         '### 字段说明',
         '',
-        '- `scanned`：`scan.root`（按 `include_extensions`）与 `scan.paths` 合并去重并扣除 `scan.exclude` 后的上游文件数。',
-        '- `recorded`：参与上游对账的去重路径数（`supported` 上游条目 ∪ `unsupported`）。',
+        '- `upstream_examples`：按扫描规则筛选、去重并排除 `scan.exclude` 后的上游文件数。',
+        '- `self_examples`：`supported` 中 `source: project` 的自写用例数，按配置去重，不参与上游对账。',
         '- `supported`：清单 `supported` 去重条目数（允许同路径多配置，含 `source: project`）。',
         '- `unsupported`：清单 `unsupported` 条目数。',
-        '- `missing`：`scanned` 中未被 `supported` / `unsupported` 覆盖的文件数（`> 0` 判红，明细见 `missing_paths`）。',
-        '- `unmatched`：`supported` / `unsupported` 中未匹配到 `scanned` 的条目数（不判红，明细见 `unmatched_paths`）。',
+        '- `missing`：扫描到但未被清单覆盖的上游文件数，明细见 `missing_paths`。',
+        '- `unmatched`：清单中未匹配到扫描文件的上游路径数，明细见 `unmatched_paths`。',
+        '- `missing` 或 `unmatched` 任一大于 0，项目状态为 `failed`。',
     ])
     return '\n'.join(lines) + '\n'
 
@@ -536,11 +542,14 @@ def render_summary(result: dict) -> str:
 def emit_annotations(result: dict) -> None:
     for entry in result['projects']:
         if entry['status'] == 'failed':
-            preview = ', '.join(entry['missing_paths'][:MISSING_ANNOTATION_LIMIT])
-            extra = (len(entry['missing_paths']) - MISSING_ANNOTATION_LIMIT)
-            suffix = f' (+{extra} more)' if extra > 0 else ''
-            print(f"::error::{entry['project']} missing {len(entry['missing_paths'])}"
-                  f' upstream unit(s): {preview}{suffix}')
+            for kind in ('missing', 'unmatched'):
+                paths = entry[f'{kind}_paths']
+                if not paths:
+                    continue
+                preview = ', '.join(paths[:ANNOTATION_LIMIT])
+                extra = len(paths) - ANNOTATION_LIMIT
+                suffix = f' (+{extra} more)' if extra > 0 else ''
+                print(f"::error::{entry['project']} {kind} {len(paths)}: {preview}{suffix}")
         elif entry['status'] == 'error':
             print(f"::error::{entry['project']} {entry['detail']}")
 
