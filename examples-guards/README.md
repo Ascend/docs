@@ -179,7 +179,7 @@ GitHub 托管的发布任务通过 [`write_example_result.py`](../scripts/write_
 - **示例与源码同仓**时，扫描 `upstream_repo` 的最新 release。查询返回 404 时，扫描工作流配置的 `default_branch`，默认为 `main`。
 - **示例单独成仓**时，在工作流中配置 `examples_repo`，扫描器会读取该仓库的默认分支。
 
-扫描器根据清单的 `scan` 规则得到待检查的文件，再与 `supported` 和 `unsupported` 中登记的上游路径比对。
+扫描器根据清单的 `scan` 规则得到待检查的文件，再与 `supported` 和 `unsupported` 中登记的上游路径双向比对。文件按相对于示例仓库根目录的完整路径匹配，区分大小写。目录条目覆盖其全部子路径。`source: project` 的自写用例不参与上游对账。
 
 ```mermaid
 flowchart TD
@@ -224,7 +224,7 @@ scan:
 | `scan.paths` | 补充未被上述规则覆盖的具体文件，如 `[scripts/run_demo.sh]`。仅填写 `paths` 时，检查范围限于列出的文件。 |
 | `scan.exclude` | 排除辅助模块、非独立入口或受硬性限制无法执行的示例。可填写文件或目录，不支持通配符。 |
 
-优先按文件登记独立入口。目录条目覆盖其全部子路径。整目录登记或排除后，扫描器可能无法发现该目录下新增的独立入口。
+优先按文件登记独立入口。整目录登记或排除后，扫描器可能无法发现该目录下新增的独立入口。
 
 ### 2.3 运行条目配置
 
@@ -287,18 +287,22 @@ unsupported:
 
 GitHub Actions 的 `examples-check` 运行摘要列出各项目的检查结果。具体路径记录在 `examples-check-<run_id>` 产物的 `result.json` 中，按项目名查找 `projects` 数组内的对应记录。
 
+- `upstream_examples` 统计按扫描规则筛选、去重并扣除 `scan.exclude` 后的上游文件数。
+- `supported` 统计去重后的运行配置数，其中 `source: project` 的自写用例数单列为 `self_examples`。同一路径的不同配置分别计数，同一配置派生的 A2、A3 任务只计一次。
+- `unsupported` 统计清单中暂不支持的上游示例路径数。
+
 本地检查时，先确认仓库中已有对应的[项目工作流](#12-项目工作流配置)，否则扫描器无法发现该项目。安装 PyYAML 后，在本仓库根目录运行以下命令。脚本会联网检查所有已接入项目，可通过环境变量 `GH_TOKEN` 提供 GitHub API 访问令牌。
 
 ```bash
 python3 scripts/examples_check.py --output /tmp/examples-check.json
 ```
 
-检查依据是路径覆盖关系，扫描文件数和登记路径数可以不同。遇到差异时，先核对扫描仓库和版本，再查看对应字段。
+同一上游路径只对账一次。`missing_paths` 或 `unmatched_paths` 任一非空，项目状态即为 `failed`。遇到差异时，先核对扫描仓库和版本，再查看对应字段。
 
 | 检查结果 | 含义与处理方式 |
 | --- | --- |
-| `missing_paths` 非空 | 扫描到的文件尚未被清单覆盖，项目检查失败。逐项确认用途并补充分类。 |
-| `unmatched_paths` 非空 | 已登记的路径未匹配到扫描文件。该项单独出现不会导致失败，需检查文件是否改名、删除或遗漏了扫描后缀。 |
+| `missing_paths` 非空 | 扫描到的文件尚未被清单覆盖。逐项确认用途并补充分类。 |
+| `unmatched_paths` 非空 | 已登记的上游路径未匹配到扫描文件。检查文件是否被移动、改名或删除，以及扫描规则是否遗漏了该路径。 |
 | `status` 为 `error` | 根据 `detail` 排查清单配置、仓库访问或路径错误。 |
 
 `missing_paths` 为空仅表示扫描范围内没有遗漏，仍需对照上游目录核实扫描规则。例如，`include_extensions` 缺少 `.sh` 时，目录扫描无法发现新增的 Shell 入口。

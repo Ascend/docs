@@ -10,18 +10,19 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import yaml
 
-API_BASE = 'https://api.github.com'
+API_BASE = 'https://api.github.com/repos'
 TEMPLATE_USES = 'examples-template.yml'
 LEGACY_DIRECTORY_UNITS = ('directories', 'mixed')
-FETCH_RETRY_WAIT_SECONDS = 10
 INTER_PROJECT_PAUSE_SECONDS = 0.5
-HTTP_TIMEOUT_SECONDS = 60
 CLONE_TIMEOUT_SECONDS = 300
-MISSING_ANNOTATION_LIMIT = 20
+ANNOTATION_LIMIT = 20
 
 
 class FatalError(Exception):
@@ -33,7 +34,7 @@ class ConfigError(Exception):
 
 
 class FetchError(Exception):
-    """Upstream fetch failed after retry -> error(fetch-failed)."""
+    """Upstream metadata could not be fetched."""
 
 
 class ScanRootMissing(Exception):
@@ -206,17 +207,18 @@ def load_manifest(path: Path) -> dict:
     if not isinstance(supported, list):
         raise ConfigError('supported must be a list')
     seen_supported: set[str] = set()
-    unique_supported_count = 0
+    self_examples_count = 0
     sup_upstream_paths: list[str] = []
     recorded: list[str] = []
     for entry in supported:
         if not isinstance(entry, dict):
             raise ConfigError('supported entries must be mappings')
         fingerprint = json.dumps(entry, sort_keys=True, ensure_ascii=False, default=str)
-        if fingerprint not in seen_supported:
-            seen_supported.add(fingerprint)
-            unique_supported_count += 1
+        if fingerprint in seen_supported:
+            continue
+        seen_supported.add(fingerprint)
         if entry.get('source', 'upstream') == 'project':
+            self_examples_count += 1
             continue
         path_value = entry.get('path')
         if not isinstance(path_value, str) or not path_value.strip():
@@ -255,7 +257,8 @@ def load_manifest(path: Path) -> dict:
     return {
         'scan_config': config,
         'recorded': unique_recorded,
-        'supported_count': unique_supported_count,
+        'supported_count': len(seen_supported),
+        'self_examples_count': self_examples_count,
         'unsupported_count': len(unsupported),
     }
 
@@ -264,7 +267,7 @@ def load_manifest(path: Path) -> dict:
 # scan replay
 # ---------------------------------------------------------------------------
 
-def scan_units(repo_root: Path, cfg: dict) -> list[str]:
+def scan_units(repo_root: Path, cfg: dict, recorded: list[str]) -> list[str]:
     found: set[str] = set()
     extensions = cfg['include_extensions']
     missing_roots: list[str] = []
@@ -280,12 +283,14 @@ def scan_units(repo_root: Path, cfg: dict) -> list[str]:
         )
     if missing_roots:
         raise ScanRootMissing(f"{', '.join(missing_roots)} not found under {repo_root}")
-    missing = sorted({path for path in cfg['paths'] if not (repo_root / path).is_file()})
-    if missing:
-        raise ScanPathMissing(', '.join(missing))
-    combined = found.union(cfg['paths'])
+    # Let reconciliation report deleted, previously recorded files as unmatched.
+    explicit = {path for path in cfg['paths'] if (repo_root / path).is_file()}
+    invalid = set(cfg['paths']).difference(explicit, recorded)
+    if invalid:
+        raise ScanPathMissing(', '.join(sorted(invalid)))
+    found.update(explicit)
     exclude = cfg['exclude']
-    return sorted(path for path in combined if not covered(path, exclude))
+    return sorted(path for path in found if not covered(path, exclude))
 
 
 def materialize_skeleton(paths: list[str], root: Path) -> None:
@@ -322,28 +327,34 @@ def _entry_matches(entry: str, units: list[str]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# fetch layer (curl; retry once per §2.3; clone fallback on truncation)
+# upstream tree lookup
 # ---------------------------------------------------------------------------
 
-def _http_json(url: str, token: str | None):
-    command = ['curl', '-sSL', '--max-time', str(HTTP_TIMEOUT_SECONDS)]
-    if token:
-        command += ['-H', f'Authorization: Bearer {token}']
-    command += ['-H', 'User-Agent: examples-check',
-                '-o', '-', '-w', '\n%{http_code}', url]
-    try:
-        proc = subprocess.run(command, capture_output=True, text=True,
-                              timeout=HTTP_TIMEOUT_SECONDS + 10)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        raise FetchError(f'http request failed: {exc}') from exc
-    if proc.returncode != 0:
-        raise FetchError(f'curl exited {proc.returncode}')
-    body, _, status = proc.stdout.rpartition('\n')
-    try:
-        payload = json.loads(body) if body.strip() else None
-    except json.JSONDecodeError as exc:
-        raise FetchError(f'invalid JSON from {url}: {exc}') from exc
-    return int(status or 0), payload
+def _http_json(path: str, token: str | None, *, allow_missing: bool = False) -> dict | None:
+    """Try the job token first, then retry the same public URL anonymously once."""
+    credentials = (token, None) if token else (None,)
+    for credential in credentials:
+        request = Request(f'{API_BASE}/{path}', headers={'User-Agent': 'examples-check'})
+        if credential:
+            request.add_unredirected_header('Authorization', f'Bearer {credential}')
+        try:
+            with urlopen(request, timeout=60) as response:
+                data = json.load(response)
+                if not isinstance(data, dict):
+                    raise ValueError('expected a JSON object')
+                return data
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 404 and allow_missing:
+                return None
+            reason = f'HTTP {exc.code}'
+        except (OSError, HTTPException, ValueError) as exc:
+            reason = type(exc).__name__
+        if not credential:
+            raise FetchError(f'{path}: {reason}')
+        print(f'{path}: {reason}, retrying anonymously', file=sys.stderr)
+        # An anonymous 404 after a failed request does not prove there is no release.
+        allow_missing = False
 
 
 def _walk_clone(repo: str, ref: str) -> tuple[list[str], str]:
@@ -375,26 +386,16 @@ def fetch_tree(repo: str, default_branch: str,
     so prefer_release=False resolves the actual default branch from the
     repo metadata instead of trusting the workflow's default_branch input.
     """
-    ref = default_branch
-    ref_source = 'default-branch'
+    ref, ref_source = default_branch, 'default-branch'
     if prefer_release:
-        status, payload = _http_json(f'{API_BASE}/repos/{repo}/releases/latest',
-                                     token)
-        if status == 200 and isinstance(payload, dict) and payload.get('tag_name'):
-            ref = str(payload['tag_name'])
-            ref_source = 'release'
-        elif status != 404:
-            raise FetchError(f'releases/latest returned HTTP {status}')
+        release = _http_json(f'{repo}/releases/latest', token, allow_missing=True)
+        if release is not None:
+            ref, ref_source = release.get('tag_name'), 'release'
     else:
-        status, payload = _http_json(f'{API_BASE}/repos/{repo}', token)
-        if status != 200 or not isinstance(payload, dict) \
-                or not payload.get('default_branch'):
-            raise FetchError(f'repos/{repo} returned HTTP {status}')
-        ref = str(payload['default_branch'])
-    status, payload = _http_json(
-        f'{API_BASE}/repos/{repo}/git/trees/{ref}?recursive=1', token)
-    if status != 200 or not isinstance(payload, dict):
-        raise FetchError(f'trees/{ref} returned HTTP {status}')
+        ref = _http_json(repo, token).get('default_branch')
+    if not isinstance(ref, str) or not ref or '\n' in ref or '\r' in ref:
+        raise FetchError(f'{repo}: invalid {ref_source} ref')
+    payload = _http_json(f'{repo}/git/trees/{ref}?recursive=1', token)
     if payload.get('truncated'):
         paths, tree_sha = _walk_clone(repo, ref)
         return {'paths': paths, 'ref': ref, 'ref_source': ref_source,
@@ -403,19 +404,6 @@ def fetch_tree(repo: str, default_branch: str,
              if entry.get('type') == 'blob']
     return {'paths': paths, 'ref': ref, 'ref_source': ref_source,
             'tree_sha': str(payload.get('sha') or '')}
-
-
-def fetch_tree_with_retry(repo: str, default_branch: str, token: str | None,
-                          prefer_release: bool = True) -> dict:
-    try:
-        return fetch_tree(repo, default_branch, token, prefer_release)
-    except FetchError as first:
-        time.sleep(FETCH_RETRY_WAIT_SECONDS)
-        try:
-            return fetch_tree(repo, default_branch, token, prefer_release)
-        except FetchError as second:
-            raise FetchError(
-                f'fetch failed after retry: {first}; {second}') from second
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +419,7 @@ def _empty_project_result(project: str, scan_repo: str,
         'target_ref': '',
         'scanned_count': 0,
         'recorded_count': 0,
+        'self_examples_count': 0,
         'supported_count': 0,
         'unsupported_count': 0,
         'missing_paths': [],
@@ -452,6 +441,10 @@ def check_project(project: str, info: dict, manifest_path: Path,
         result['detail'] = str(exc)
         return result
     recorded = manifest['recorded']
+    result['recorded_count'] = len(recorded)
+    result['self_examples_count'] = manifest['self_examples_count']
+    result['supported_count'] = manifest['supported_count']
+    result['unsupported_count'] = manifest['unsupported_count']
     cfg = manifest['scan_config']
     if not cfg['roots'] and not cfg['paths']:
         units: list[str] = []
@@ -468,7 +461,7 @@ def check_project(project: str, info: dict, manifest_path: Path,
             root = Path(tmp)
             materialize_skeleton(fetched['paths'], root)
             try:
-                units = scan_units(root, cfg)
+                units = scan_units(root, cfg, recorded)
             except ScanRootMissing as exc:
                 result['detail'] = f'scan-root-missing: {exc}'
                 return result
@@ -476,17 +469,12 @@ def check_project(project: str, info: dict, manifest_path: Path,
                 result['detail'] = f'scan-path-missing: {exc}'
                 return result
     result['scanned_count'] = len(units)
-    result['recorded_count'] = len(recorded)
-    result['supported_count'] = manifest['supported_count']
-    result['unsupported_count'] = manifest['unsupported_count']
     outcome = reconcile(units, recorded)
     result['missing_paths'] = outcome['missing']
     result['unmatched_paths'] = outcome['unmatched']
-    if outcome['missing']:
-        result['status'] = 'failed'
-        result['detail'] = f"missing {len(outcome['missing'])} examples"
-    else:
-        result['status'] = 'success'
+    details = [f'{kind} {len(paths)}' for kind, paths in outcome.items() if paths]
+    result['status'] = 'failed' if details else 'success'
+    result['detail'] = ', '.join(details)
     return result
 
 
@@ -503,32 +491,34 @@ def render_summary(result: dict) -> str:
          f"failed {result['summary']['failed']}, "
          f"error {result['summary']['error']}"),
         '',
-        '| project | status | scan_repo@ref | scanned | recorded | supported | unsupported | missing | unmatched | detail |',
+        '| project | status | scan_repo@ref | upstream_examples | self_examples | supported | unsupported | missing | unmatched | detail |',
         '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ]
     for entry in result['projects']:
         ref = entry.get('target_ref') or '–'
+        checked = entry['status'] != 'error'
         detail = str(entry['detail']).replace('|', '\\|').replace('\n', ' ')
         lines.append(
             f"| {entry['project']} | {entry['status']} "
             f"| {entry['scan_repo']}@{ref} "
-            f"| {entry.get('scanned_count', 0)} "
-            f"| {entry.get('recorded_count', 0)} "
+            f"| {entry['scanned_count'] if checked else '–'} "
+            f"| {entry.get('self_examples_count', 0)} "
             f"| {entry.get('supported_count', 0)} "
             f"| {entry.get('unsupported_count', 0)} "
-            f"| {len(entry['missing_paths'])} "
-            f"| {len(entry['unmatched_paths'])} "
+            f"| {len(entry['missing_paths']) if checked else '–'} "
+            f"| {len(entry['unmatched_paths']) if checked else '–'} "
             f'| {detail} |')
     lines.extend([
         '',
         '### 字段说明',
         '',
-        '- `scanned`：`scan.root`（按 `include_extensions`）与 `scan.paths` 合并去重并扣除 `scan.exclude` 后的上游文件数。',
-        '- `recorded`：参与上游对账的去重路径数（`supported` 上游条目 ∪ `unsupported`）。',
+        '- `upstream_examples`：按扫描规则筛选、去重并排除 `scan.exclude` 后的上游文件数。',
+        '- `self_examples`：`supported` 中 `source: project` 的自写用例数，按配置去重，不参与上游对账。',
         '- `supported`：清单 `supported` 去重条目数（允许同路径多配置，含 `source: project`）。',
         '- `unsupported`：清单 `unsupported` 条目数。',
-        '- `missing`：`scanned` 中未被 `supported` / `unsupported` 覆盖的文件数（`> 0` 判红，明细见 `missing_paths`）。',
-        '- `unmatched`：`supported` / `unsupported` 中未匹配到 `scanned` 的条目数（不判红，明细见 `unmatched_paths`）。',
+        '- `missing`：扫描到但未被清单覆盖的上游文件数，明细见 `missing_paths`。',
+        '- `unmatched`：清单中未匹配到扫描文件的上游路径数，明细见 `unmatched_paths`。',
+        '- `missing` 或 `unmatched` 任一大于 0，项目状态为 `failed`。',
     ])
     return '\n'.join(lines) + '\n'
 
@@ -536,11 +526,14 @@ def render_summary(result: dict) -> str:
 def emit_annotations(result: dict) -> None:
     for entry in result['projects']:
         if entry['status'] == 'failed':
-            preview = ', '.join(entry['missing_paths'][:MISSING_ANNOTATION_LIMIT])
-            extra = (len(entry['missing_paths']) - MISSING_ANNOTATION_LIMIT)
-            suffix = f' (+{extra} more)' if extra > 0 else ''
-            print(f"::error::{entry['project']} missing {len(entry['missing_paths'])}"
-                  f' upstream unit(s): {preview}{suffix}')
+            for kind in ('missing', 'unmatched'):
+                paths = entry[f'{kind}_paths']
+                if not paths:
+                    continue
+                preview = ', '.join(paths[:ANNOTATION_LIMIT])
+                extra = len(paths) - ANNOTATION_LIMIT
+                suffix = f' (+{extra} more)' if extra > 0 else ''
+                print(f"::error::{entry['project']} {kind} {len(paths)}: {preview}{suffix}")
         elif entry['status'] == 'error':
             print(f"::error::{entry['project']} {entry['detail']}")
 
@@ -586,7 +579,7 @@ def run(args: argparse.Namespace) -> int:
     thin = load_thin_workflows(workflows_dir)
     if not thin:
         raise FatalError(f'no workflow under {workflows_dir} calls the engine')
-    token = args.token or os.environ.get('GH_TOKEN') or None
+    token = args.token
 
     names = sorted(thin)
     projects: list[dict] = []
@@ -597,7 +590,7 @@ def run(args: argparse.Namespace) -> int:
         prefer_release = not info.get('examples_repo')
 
         def fetcher(repo: str, branch: str, _t=token, _p=prefer_release) -> dict:
-            return fetch_tree_with_retry(repo, branch, _t, _p)
+            return fetch_tree(repo, branch, _t, _p)
         manifest_path = projects_root / name / 'examples_manifest.yaml'
         if not manifest_path.is_file():
             scan_repo = info.get('examples_repo') or info.get('upstream_repo') or ''
@@ -630,7 +623,7 @@ def main(argv: list[str] | None = None) -> None:
                         help='Directory holding <name>/examples_manifest.yaml per project')
     parser.add_argument('--output', default='result.json',
                         help='Path of the aggregate result.json')
-    parser.add_argument('--token', default='',
+    parser.add_argument('--token', default=os.environ.get('GH_TOKEN'),
                         help='GitHub token (defaults to $GH_TOKEN)')
     args = parser.parse_args(argv)
     try:
