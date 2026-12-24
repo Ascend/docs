@@ -1,4 +1,4 @@
-"""NPU compatibility override for torchtitan v0.4.0 on Ascend.
+"""NPU compatibility override for torchtitan (latest release) on Ascend.
 
 Activated through torchtitan's official override mechanism
 (``--override npu_compat.npu_attention``); no upstream source file is

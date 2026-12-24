@@ -106,17 +106,24 @@ scan:
 # per-document causal reference.  Every examples run re-measures them and
 # prints the numbers to stderr).
 #
-# Stack: CANN 9.2.0 (container image) / torch 2.15.0 / torch_npu
-# 2.15.0.dev20261116 (Ascend's nightly channel) / triton-ascend
-# 3.6.0+dev20261112 (Ascend's nightly channel) / modelscope 1.40.2.
-# The nightly torch_npu is what makes torchtitan v0.4.0 runnable at all: it
-# needs torch >= 2.15 APIs, and the newest published torch_npu (2.14.0)
-# pins torch==2.14.0.*.
+# Stack: CANN 9.2.0 (container image) / torch 2.15.0 / torch_npu 2.15.0
+# (Ascend's released channel) / triton-ascend 3.6.0.post3 (Ascend's
+# released channel) / modelscope 1.40.2.
+# All three are *released* versions, not nightly dev builds: the Ascend
+# nightly channel rotates its dev builds (it only keeps the last ~14 of
+# them), so an exact pin into it breaks as soon as the build is dropped --
+# that is what turned this guard red on 2026-12-22
+# (`triton-ascend==3.6.0+dev20261112` -> "No solution found").  torch_npu
+# 2.15.0 pins torch==2.15.0.*, matching the CPU wheel, and the upstream
+# latest release (0.5.0) runs on that pair (verified on hdc-stable-npu-1:
+# torchtitan 0.5.0 + torch 2.15.0+cpu, 1-card and TP=2 runs green).
 #
-# Status: the entries below were re-written for the v0.4.0 recipe CLI on
-# 2026-11-10 and have **not** been re-measured yet.  The "measured exit 0"
-# notes further down come from the v0.3.0-era runs (2026-10-26 / -27) and
-# describe the same upstream recipes -- not the v0.4.0 CLI.
+# Status: the entries below target the upstream latest release's recipe
+# CLI (the recipe module was ported to it on 2026-12-24: precision moved
+# to the root-level `Trainer.Config.precision`, the compiled-region list
+# moved to `model.local_compile.regions`).  The "measured exit 0" notes
+# further down come from the v0.3.0-era runs (2026-10-26 / -27) and
+# describe the same upstream recipes -- not the current CLI.
 supported:
   # 1) Single card: 2 steps of the llama3 debugmodel on one NPU.  Covers
   #    recipe loading, model build, tokenizer + dataloader (c4_test),
@@ -136,10 +143,17 @@ supported:
       - --output-dir ${CI_OUTPUT_DIR}/llama3_debugmodel
     timeout_minutes: 60
 
-  # 2) Two cards: the same model with FSDP shard=2 + bfloat16.  Adds real
-  #    cross-rank HCCL collectives, DTensor parameter distribution and the
-  #    FSDP2 MixedPrecisionPolicy (the one whose `param_dtype_override_fn`
-  #    keyword needs torch >= 2.15).
+  # 2) Two cards: the same model with bfloat16 and TP over 2 ranks.  Adds
+  #    real cross-rank HCCL collectives (all-gather / reduce-scatter) and
+  #    the FSDP2 MixedPrecisionPolicy.
+  #
+  #    TP instead of FSDP sharding over two data-parallel ranks: upstream
+  #    reduces the model's FLOPs metric with a **float64** all-reduce over
+  #    the DP mesh, and HCCL on Atlas A2/A3 has no FP64 collective (the
+  #    supported set is int8/16/32/64 + fp16/fp32/bf16; FP64 collectives
+  #    only exist on Ascend 950) -> every run with
+  #    `data_parallel_shard_degree > 1` dies with
+  #    `RuntimeError: HCCL allreduce: Unsupported data type at::kDouble`.
   - path: example/run_train_2card.sh
     source: project
     profile: torchtitan
@@ -325,49 +339,7 @@ supported:
       - --output-dir ${CI_OUTPUT_DIR}/deepseek_v3_debugmodel_mtp
     timeout_minutes: 60
 
-  # 7) Two cards: qwen3 1.7B.  The weights plus the optimizer state are
-  #    ~20 GB, which does not fit one 32 GB card together with the
-  #    activations (measured: OOM), but two cards do.  Same assets as the
-  #    0.6B entry (setup fetches Qwen3-1.7B's tokenizer) and the same
-  #    bundled dataset.
-  - path: example/run_train_2card.sh
-    source: project
-    profile: torchtitan
-    runner: linux-aarch64-a2-2
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-a3-ubuntu22.04-py3.12
-    npu_devices: '0,1'
-    overlay_args:
-      - --module npu_recipes
-      - --config qwen3_1_7b
-      - --override npu_compat.npu_attention
-      - --output-dir ${CI_OUTPUT_DIR}/qwen3_1_7b
-    timeout_minutes: 90
-
-  # 8) Eight cards: deepseek_v3 16B, whose recipe asks for expert
-  #    parallelism of 8.  It runs in bfloat16 (the recipe's
-  #    npu_recipes.deepseek_v3_16b sets training.dtype): in float32 the
-  #    parameters, gradients and AdamW states alone need 16B x 16 bytes =
-  #    256 GB, i.e. exactly the 8 x 32 GB of the runner before any
-  #    activation.  Needs the per-family override and the
-  #    deepseek-moe-16b-base tokenizer asset.
-  - path: example/run_train_8card.sh
-    source: project
-    profile: torchtitan
-    runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-a3-ubuntu22.04-py3.12
-    npu_devices: '0,1,2,3,4,5,6,7'
-    overlay_args:
-      - --module npu_recipes
-      - --config deepseek_v3_16b
-      - --override npu_compat_deepseek.deepseek_attention
-      - --output-dir ${CI_OUTPUT_DIR}/deepseek_v3_16b
-    timeout_minutes: 120
-
-  # 9) muse_glimmer, single card (text path; the multimodal variant needs
+  # 7) muse_glimmer, single card (text path; the multimodal variant needs
   #    an NPU op the vision path does not have yet).  Its attention is its
   #    own class (GQAttention plus a query scaling, an output gate and a
   #    per-layer sliding window), so it gets its own override -- the
@@ -519,6 +491,20 @@ unsupported_configs:
   # （deepseek_v3_16b 的 ep=8 绿了）。要跑 14B dense 需要更多卡或 8-bit 优化器。
   - torchtitan_recipes/tests/models/qwen3.py:qwen3_14b
 
+  # qwen3_1_7b（2 卡档）：**data-parallel 档位撞上 A2/A3 的 FP64 集合通信缺口** ——
+  # 它的存在理由是「权重 + 优化器状态 ~20 GB，单张 32 GB 卡装不下（实测 OOM），两张卡
+  # 装得下」，也就是必须用 FSDP 分片（data_parallel_shard_degree=2 → dp_enabled）。
+  # 而上游把模型的 FLOPs 指标用 **float64** 张量在 DP mesh 上做 all-reduce
+  # （torchtitan/trainer.py 的 dist_mean_tensor），HCCL 在 A2/A3 上只支持
+  # int8/16/32/64 + fp16/fp32/bf16（FP64 只有 Ascend 950 有）→ 任何 dp>1 的运行
+  # 都停在 `RuntimeError: HCCL allreduce: Unsupported data type at::kDouble`
+  # （2026-12-24 在 hdc-stable-npu-1 实测：2 卡 FSDP dp=2 必挂，把上游那一行改成
+  # float32 才过）。
+  # 不打上游补丁时的替代是 TP=2（dp 保持 1，跳过那步 all-reduce），但那样每卡只放
+  # 一半权重，「单卡装不下」这个前提就不成立了，条目失去意义 → 挪 unsupported，
+  # 等上游修好 dtype（或 A2/A3 支持 FP64 集合通信）再加回。
+  - torchtitan_recipes/tests/models/qwen3.py:qwen3_1_7b
+
   # --- qwen3 系：RoPE 无墙（CosSinRoPE 纯 cos/sin，无 complex），debugmodel 系已跑通
   # （见 supported 段：debugmodel / moe_param_groups / moe_debug，
   # 2026-10-27 实测 exit 0）。规模档也进了 supported（0.6B 1 卡 / 1.7B 2 卡），
@@ -589,8 +575,13 @@ unsupported_configs:
   #   · deepseek_v3_debugmodel_hybridep：过了 EP 校验后下一步要 deep_ep 库
   #     （DeepEP，CUDA-only，需从 GitHub 源码编译）→ NPU 无解；
   #   · deepseek_v3_16b：expert_parallel_degree=8 → 需要 8 卡（CI runner
-  #     linux-aarch64-a2-8 存在）—— 已进 supported 段（8 卡，bfloat16，per-family
-  #     override + deepseek-moe-16b-base 的 tokenizer 资产）。
+  #     linux-aarch64-a2-8 存在）；但它同时是 **data-parallel 档位**：8 卡上
+  #     dp_shard 被 mesh 约束填成 8（dp_replicate*dp_shard*cp*tp*pp == world_size）
+  #     → dp_enabled → 上游 FLOPs 指标的 float64 all-reduce 撞上 A2/A3 没有
+  #     FP64 集合通信 → `HCCL allreduce: Unsupported data type at::kDouble`
+  #     （2026-12-24 实测）。EP=8 在 8 卡上没有避开 dp>1 的走法 → 挪 unsupported，
+  #     等上游修好那处 dtype 再加回。
+  - torchtitan_recipes/tests/models/deepseek_v3.py:deepseek_v3_16b
   # 2026-10-26 复测：flex 墙的根因已定位为三层（见上面 llama3 系段落）——除 torch_npu 自身
   # 的 flex lowering 缺口外，torch_npu 2.14.0 的 make_reduction(strict_sum=) 与
   # triton-ascend 3.6.0 的 -std=c++17 也各自独立地卡住编译路径。

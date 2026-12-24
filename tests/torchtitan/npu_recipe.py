@@ -18,7 +18,7 @@ This module provides the tiny recipe the quick-start trains with:
 Everything else is upstream's: the loss is upstream's ``ChunkedLossWrapper``
 around a plain ``CrossEntropyLoss``, and the model's compiled regions
 (``loss`` / ``fused_binary_activation`` / ``rope``) are the ones upstream
-compiles by default -- they run on the torch_npu nightly stack as they are.
+compiles by default -- they run on the torch_npu stack as they are.
 
 The recipe lives outside the torchtitan checkout (next to the NPU override
 modules) and is activated with ``PYTHONPATH``::
@@ -34,8 +34,9 @@ from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLo
 from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 from torchtitan.components.optim import AdamW, Optim, OptimizersContainer
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.llama3 import build_model_config
 from torchtitan.observability.metrics import MetricsProcessor
@@ -71,27 +72,41 @@ in inductor's SIMD scheduling on NPU (``SympifyError``); it is not part of
 llama3, but the filter is shared with the examples track.
 
 The remaining regions (``fused_binary_activation`` / ``rope`` / ...) lower
-fine on the torch_npu nightly stack and stay compiled -- the compiled
-``rope`` region is also what makes upstream's own ``ComplexRoPE`` work on
-NPU (it gathers the cache's real view instead of the complex one).
+fine on the torch_npu stack and stay compiled -- the compiled ``rope``
+region is also what makes upstream's own ``ComplexRoPE`` work on NPU (it
+gathers the cache's real view instead of the complex one).
 """
 
 MAX_NUM_DOCUMENTS = max(16, (NUM_TOKENS_PER_MICROBATCH + 511) // 512)
 """Upper bound on document segments packed into one microbatch.
 
 Same estimate upstream's own recipes use (``c4_document_capacity``): ~16
-document slots per 512 tokens, at least 16 for short batches.  It has to be
-an upper bound because the packed rows are padded to it.
+document slots per 512 tokens, at least 16 for short batches.  It has to
+be an upper bound because the packed rows are padded to it.
 """
 
 
-def _debugmodel_config(*, bf16: bool = False) -> Trainer.Config:
+def _debugmodel_config(*, bf16: bool = False, tp_degree: int = 1) -> Trainer.Config:
     """Build the quick-start config.
 
     ``bf16`` switches the FSDP parameter dtype to bfloat16 (mixed
     precision); the fp32 variant keeps the parameters in float32.
+
+    ``tp_degree`` is the tensor-parallel degree.  The two-card run uses
+    ``tp_degree=2`` instead of FSDP sharding over two data-parallel
+    ranks: upstream reduces the model's FLOPs metric with a **float64**
+    all-reduce over the data-parallel mesh, and HCCL on Atlas A2/A3 has
+    no FP64 collective (the supported set is int8/16/32/64 + fp16/fp32/
+    bf16; FP64 collectives only exist on Ascend 950), so any run with
+    ``data_parallel_shard_degree > 1`` dies with::
+
+        RuntimeError: HCCL allreduce: Unsupported data type at::kDouble
+
+    Tensor parallelism keeps the data-parallel degree at 1, which skips
+    that reduction entirely, while the two cards still talk to each other
+    (all-gather / reduce-scatter over HCCL).
     """
-    parallelism = ParallelismConfig()
+    parallelism = ParallelismConfig(tensor_parallel_degree=tp_degree)
     model_config = build_model_config(
         "debugmodel",
         seq_len=SEQ_LEN,
@@ -100,11 +115,13 @@ def _debugmodel_config(*, bf16: bool = False) -> Trainer.Config:
     )
     # The compiled regions torch_npu cannot lower stay eager (see
     # UNLOWERABLE_COMPILE_REGIONS).
-    model_config.local_compile_regions = [
-        region
-        for region in model_config.local_compile_regions
-        if region not in UNLOWERABLE_COMPILE_REGIONS
-    ]
+    model_config.local_compile = LocalCompileConfig(
+        regions=[
+            region
+            for region in model_config.local_compile.regions
+            if region not in UNLOWERABLE_COMPILE_REGIONS
+        ]
+    )
     return Trainer.Config(
         loss=ChunkedLossWrapper.Config(
             loss_fn=CrossEntropyLoss.Config(
@@ -113,6 +130,11 @@ def _debugmodel_config(*, bf16: bool = False) -> Trainer.Config:
         ),
         hf_assets_path="./tests/assets/tokenizer",
         model=model_config,
+        precision=PrecisionConfig(
+            dtype="float32",
+            param_dtype="bfloat16" if bf16 else "float32",
+            reduce_dtype="float32",
+        ),
         optim=Optim.Config(
             optimizer=OptimizersContainer.Config(
                 optimizers=[AdamW.Config(pattern=r".*", lr=8e-4)]
@@ -120,9 +142,7 @@ def _debugmodel_config(*, bf16: bool = False) -> Trainer.Config:
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=NUM_TOKENS_PER_MICROBATCH,
-            max_context_length=model_config.max_context_length,
             steps=STEPS,
-            mixed_precision_param="bfloat16" if bf16 else "float32",
         ),
         dataloader=GrainDataLoader.Config(
             max_num_documents=MAX_NUM_DOCUMENTS,
@@ -147,14 +167,15 @@ def llama3_npu_debugmodel() -> Trainer.Config:
     return _debugmodel_config()
 
 
-def llama3_npu_debugmodel_bf16() -> Trainer.Config:
-    """Dual-card quick-start: same recipe with bfloat16 parameters."""
-    return _debugmodel_config(bf16=True)
+def llama3_npu_debugmodel_bf16_tp2() -> Trainer.Config:
+    """Dual-card quick-start: same recipe, bfloat16 parameters, TP over
+    the two cards (see ``_debugmodel_config`` for why not FSDP sharding)."""
+    return _debugmodel_config(bf16=True, tp_degree=2)
 
 
 __all__ = [
     "SEQ_LEN",
     "STEPS",
     "llama3_npu_debugmodel",
-    "llama3_npu_debugmodel_bf16",
+    "llama3_npu_debugmodel_bf16_tp2",
 ]
