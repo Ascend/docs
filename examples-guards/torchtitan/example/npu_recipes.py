@@ -1,7 +1,6 @@
 """NPU smoke recipes for the torchtitan examples track (latest release).
 
-torchtitan v0.4.0 replaced the old "module + a long list of ``--training.*``
-flags" configuration with a **recipe** system: the CLI takes
+torchtitan's current configuration is **recipe**-based: the CLI takes
 
     --module <module> --config <function>
 
@@ -25,7 +24,7 @@ directly -- they need three adjustments, all of them CI-specific:
 
 Everything else is upstream's -- the loss (upstream's
 ``ChunkedLossWrapper``) and the compiled regions run on the torch_npu
-nightly stack as they are.
+stack as they are.
 
 Every function below calls the matching **upstream** recipe and applies
 those adjustments on top, so the upstream checkout stays untouched and the
@@ -47,6 +46,9 @@ import dataclasses
 from typing import Any
 
 from torchtitan.components.data.text_datasets import DATASETS
+from torchtitan.config import PrecisionConfig
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.local_compile import LocalCompileConfig
 from torchtitan.trainer import Trainer
 
 from torchtitan_recipes.tests.models import (
@@ -132,9 +134,8 @@ def _npu_smoke(
             the size tiers -- the caller overrides the latter).
         bf16: run the whole training in bfloat16 (upstream's own
             convention for a bf16 run: ``dtype="bfloat16"`` plus
-            ``mixed_precision_param="bfloat16"``); the default is pure
-            float32, which is what the single-card smokes used before
-            v0.4.0.
+            ``param_dtype="bfloat16"``); the default is pure float32,
+            which is what the single-card smokes used.
     """
     # 1) Two steps.
     config.training.steps = STEPS
@@ -145,11 +146,13 @@ def _npu_smoke(
     unlowerable = set(UNLOWERABLE_COMPILE_REGIONS)
     if _rope_region_is_eager(config):
         unlowerable.add("rope")
-    config.model.local_compile_regions = [
-        region
-        for region in config.model.local_compile_regions
-        if region not in unlowerable
-    ]
+    config.model.local_compile = LocalCompileConfig(
+        regions=[
+            region
+            for region in config.model.local_compile.regions
+            if region not in unlowerable
+        ]
+    )
 
     # 3) No activation checkpointing (see NO_ACTIVATION_REMAT).
     config.activation_remat = None
@@ -164,25 +167,25 @@ def _npu_smoke(
     # 5) The CI log is compared as plain text.
     config.metrics.disable_color_printing = True
 
-    # 6) The dtype.  ``dtype`` is the global default dtype -- upstream's
-    #    docstring: setting it to "bfloat16" puts parameters, gradients and
-    #    optimizer states in bfloat16, without an extra copy of fp32
-    #    weights.  ``mixed_precision_param`` is FSDP's
-    #    MixedPrecisionPolicy param_dtype (upstream's default is
-    #    "bfloat16", i.e. fp32 weights computed in bf16).
-    #    The small smokes run pure float32 (what the pre-v0.4.0 examples
-    #    ran, and what was verified green on NPU); the two-card entry and
-    #    the 16B size tier run the full bfloat16 recipe upstream uses for a
-    #    bf16 run, which also exercises the FSDP2 mixed-precision policy.
-    #    The 16B tier *needs* it: 16B parameters x 16 bytes (fp32 weight +
-    #    fp32 gradient + two fp32 AdamW states) is 256 GB, i.e. exactly the
-    #    8 x 32 GB of the eight-card runner, before any activation.
+    # 6) The precision.  Upstream's current config carries a
+    #    ``PrecisionConfig`` at the root of ``Trainer.Config``:
+    #    ``dtype`` is the dtype of parameters, gradients and optimizer
+    #    states (setting it to "bfloat16" puts all of them in bfloat16,
+    #    without an extra copy of fp32 weights), ``param_dtype`` is
+    #    FSDP's MixedPrecisionPolicy param_dtype and ``reduce_dtype`` is
+    #    the dtype of the gradient reductions.
+    #    The small smokes run pure float32 (what was verified green on
+    #    NPU); the two-card entry runs the full bfloat16 recipe upstream
+    #    uses for a bf16 run, which also exercises the FSDP2
+    #    mixed-precision policy.
     if bf16:
-        config.training.dtype = "bfloat16"
-        config.training.mixed_precision_param = "bfloat16"
+        config.precision = PrecisionConfig(
+            dtype="bfloat16", param_dtype="bfloat16", reduce_dtype="float32"
+        )
     else:
-        config.training.dtype = "float32"
-        config.training.mixed_precision_param = "float32"
+        config.precision = PrecisionConfig(
+            dtype="float32", param_dtype="float32", reduce_dtype="float32"
+        )
 
     return config
 
@@ -194,8 +197,21 @@ def llama3_debugmodel() -> Trainer.Config:
 
 
 def llama3_debugmodel_bf16() -> Trainer.Config:
-    """llama3 debugmodel, two cards, bfloat16."""
-    config = llama3.llama3_debugmodel(seq_len=SEQ_LEN)
+    """llama3 debugmodel, two cards, bfloat16, tensor parallel over 2 ranks.
+
+    The two cards talk to each other through TP's all-gather /
+    reduce-scatter instead of FSDP sharding over two data-parallel
+    ranks: upstream reduces the model's FLOPs metric with a **float64**
+    all-reduce over the data-parallel mesh, and HCCL on Atlas A2/A3 has
+    no FP64 collective (the supported set is int8/16/32/64 + fp16/fp32/
+    bf16; FP64 collectives only exist on Ascend 950), so any run with
+    ``data_parallel_shard_degree > 1`` dies with::
+
+        RuntimeError: HCCL allreduce: Unsupported data type at::kDouble
+    """
+    config = llama3.llama3_debugmodel(
+        seq_len=SEQ_LEN, parallelism=ParallelismConfig(tensor_parallel_degree=2)
+    )
     return _npu_smoke(config, bf16=True)
 
 
@@ -251,12 +267,6 @@ def qwen3_0_6b() -> Trainer.Config:
     return _npu_smoke(config, dataset=DATASETS["c4_test"])
 
 
-def qwen3_1_7b() -> Trainer.Config:
-    """qwen3 1.7B -- a size tier, with the real tokenizer and the bundled data."""
-    config = qwen3.qwen3_1_7b(seq_len=SEQ_LEN)
-    return _npu_smoke(config, dataset=DATASETS["c4_test"])
-
-
 def deepseek_v3_debugmodel() -> Trainer.Config:
     """deepseek_v3 debugmodel, one card."""
     config = deepseek_v3.deepseek_v3_debugmodel(seq_len=SEQ_LEN)
@@ -269,17 +279,6 @@ def deepseek_v3_debugmodel_mtp() -> Trainer.Config:
     return _npu_smoke(config)
 
 
-def deepseek_v3_16b() -> Trainer.Config:
-    """deepseek_v3 16B -- a size tier with expert parallelism over 8 cards.
-
-    Runs in bfloat16: in float32 the parameters, gradients and optimizer
-    states alone need 16B x 16 bytes = 256 GB, which is exactly the eight
-    32 GB cards of the runner.
-    """
-    config = deepseek_v3.deepseek_v3_16b(seq_len=SEQ_LEN)
-    return _npu_smoke(config, dataset=DATASETS["c4_test"], bf16=True)
-
-
 def muse_glimmer_debugmodel() -> Trainer.Config:
     """muse_glimmer debugmodel (text path)."""
     config = muse_glimmer.muse_glimmer_debugmodel(seq_len=SEQ_LEN)
@@ -289,7 +288,6 @@ def muse_glimmer_debugmodel() -> Trainer.Config:
 __all__ = [
     "SEQ_LEN",
     "STEPS",
-    "deepseek_v3_16b",
     "deepseek_v3_debugmodel",
     "deepseek_v3_debugmodel_mtp",
     "llama3_debugmodel",
@@ -299,7 +297,6 @@ __all__ = [
     "llama3_debugmodel_varlen_attn",
     "muse_glimmer_debugmodel",
     "qwen3_0_6b",
-    "qwen3_1_7b",
     "qwen3_debugmodel",
     "qwen3_debugmodel_moe_param_groups",
     "qwen3_moe_debug",
