@@ -6,7 +6,7 @@
 
 - **NPU 兼容 override**：用 torchtitan 官方 override 机制替换 attention 后端（上游的 flex / varlen 后端在 NPU 上跑不起来），训练前先断言替换组件与上游组件数值等价。
 - **单卡训练**：本文自带的 recipe（llama3 `debugmodel`，~6 M 参数）真跑 2 步，验证配置解析、dataloader 构造、forward + backward 整条链路。
-- **多卡训练**：双卡 FSDP shard + bfloat16 训练，验证 HCCL 集合通信与 DTensor 参数分布。
+- **多卡训练**：双卡 TP=2 + bfloat16 训练，验证两张卡之间的 HCCL 集合通信（all-gather / reduce-scatter）与混合精度。
 
 多卡训练需要至少 2 张 NPU。
 
@@ -47,10 +47,10 @@ CANN 最低版本为 8.0.rc1，安装 CANN 时请同时安装 Kernel 算子包�
 | Python | 3.12 |
 | CANN | 9.2.0 |
 | torch | 2.15.0+cpu |
-| torch_npu | 2.15.0.dev20261116 |
-| triton-ascend | 3.6.0+dev20261112 |
-| torchtitan | 最新 stable release（二进制 wheel 与源码安装用同一个 tag） |
-| 训练配置 | 本文自带的 recipe `npu_recipe.py::llama3_npu_debugmodel`（单卡 fp32）/ `llama3_npu_debugmodel_bf16`（多卡 bf16）：模型是 llama3 `debugmodel`（dim=256 / 6 层 / 16 head / vocab 2048，~6 M 参数），数据是上游自带的 `tests/assets/c4_test`，tokenizer 是上游自带的 `tests/assets/tokenizer`，不下载任何权重 |
+| torch_npu | 2.15.0 |
+| triton-ascend | 3.6.0.post3 |
+| torchtitan | 最新 stable release（二进制 wheel 与源码安装用同一个 tag；当前 0.5.0，在 torch 2.15 上验证过） |
+| 训练配置 | 本文自带的 recipe `npu_recipe.py::llama3_npu_debugmodel`（单卡 fp32）/ `llama3_npu_debugmodel_bf16_tp2`（双卡 bf16 + TP=2）：模型是 llama3 `debugmodel`（dim=256 / 6 层 / 16 head / vocab 2048，~6 M 参数），数据是上游自带的 `tests/assets/c4_test`，tokenizer 是上游自带的 `tests/assets/tokenizer`，不下载任何权重 |
 
 ## 前置安装
 
@@ -99,13 +99,14 @@ Python 3.12.xxx
 
 ```shell #test-setup
 uv pip install -f https://mirrors.aliyun.com/pytorch-wheels/cpu torch==2.15.0
-uv pip install --no-deps --find-links https://repo.huaweicloud.com/ascend/repos/pypi/nightly/torch-npu/ torch_npu==2.15.0.dev20261116
+uv pip install --no-deps --extra-index-url https://repo.huaweicloud.com/repository/pypi/simple torch_npu==2.15.0
 uv pip install numpy
 ```
 
 ```{admonition} Note
 :class: note
-`torch_npu` 装的是 Ascend nightly 源的版本（与 torch 2.15 配套）。
+`torch_npu` 装的是昇腾正式发布的 2.15.0（`torch==2.15.0.*` 与上面的 torch 严格配套），
+不用 nightly 构建。
 ```
 
 检查 torch / torch_npu 是否装好且 NPU 设备可用(下面的命令用 Python 执行)：
@@ -122,7 +123,7 @@ print('count:', torch.npu.device_count())
 
 ```shell #test-result id="check-torch"
 torch= 2.15.0+cpu
-torch_npu= 2.15.0.dev20261116
+torch_npu= 2.15.0
 is_available: True
 count: 2
 ```
@@ -134,11 +135,11 @@ count: 2
 
 ### 安装 triton-ascend
 
-`triton-ascend` 是 Ascend 的 Triton fork，本文装与 `torch_npu` 配套的 nightly 版。
+`triton-ascend` 是 Ascend 的 Triton fork，本文装与 `torch_npu` 配套的正式版。
 
 ```shell #test-setup
 set -euo pipefail
-uv pip install --no-deps --find-links https://repo.huaweicloud.com/ascend/repos/pypi/nightly/triton-ascend/ triton-ascend==3.6.0+dev20261112
+uv pip install --no-deps --extra-index-url https://repo.huaweicloud.com/repository/pypi/simple triton-ascend==3.6.0.post3
 uv pip install pybind11
 ```
 
@@ -152,18 +153,20 @@ print('triton-ascend', version('triton-ascend'))
 输出结果如下：
 
 ```shell #test-result id="triton-install"
-triton-ascend 3.6.0+dev20261112
+triton-ascend 3.6.0.post3
 ```
 
 ## 安装 torchtitan
 
+本文跟上游的**最新 stable release**（二进制 wheel 与源码安装用同一个 tag）。
+
 ### 通过 uv 安装
 
-`uv pip install torchtitan` 直接装最新 stable release：
+`uv pip install torchtitan` 装 PyPI 上的正式版 wheel：
 
 ```shell #test-setup
 printf 'attn-gym\n' > /tmp/torchtitan-excludes.txt
-uv pip install --excludes /tmp/torchtitan-excludes.txt --extra-index-url https://mirrors.aliyun.com/pypi/simple/ torchtitan
+uv pip install --excludes /tmp/torchtitan-excludes.txt --extra-index-url https://mirrors.aliyun.com/pypi/simple/ torchtitan "tokenizers>=0.15.0,<1.0"
 ```
 
 验证装上的版本(下面的命令用 Python 执行)：
@@ -181,7 +184,9 @@ torchtitan xxx
 
 ```{admonition} Note
 :class: note
-xxx 表示最新的版本号。
+`tokenizers` 必须 `<1.0`：1.0 把 `Tokenizer.token_to_id` 挪到了 `Tokenizer.compile()`，
+torchtitan 的 tokenizer 组件还在用老 API，不加这个上限会在训练时炸
+`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'token_to_id'`。
 ```
 
 ### 从源码安装
@@ -203,7 +208,7 @@ fi
 set -euo pipefail
 git clone --depth 1 --branch <ref> https://github.com/pytorch/torchtitan.git
 cd torchtitan
-uv pip install --excludes /tmp/torchtitan-excludes.txt -e .
+uv pip install --excludes /tmp/torchtitan-excludes.txt "tokenizers>=0.15.0,<1.0" -e .
 ```
 
 验证装上的版本(下面的命令用 Python 执行，需在克隆出来的源码目录里跑)：
@@ -221,7 +226,7 @@ torchtitan xxx
 ```{admonition} Note
 :class: note
 xxx 表示最新的版本号。
-`<ref>`、`UPSTREAM_REF` 换成上游最新 release 的 tag。
+`<ref>`、`UPSTREAM_REF` 用上游最新 release 的 tag。
 ```
 
 ## 跑训练
@@ -328,7 +333,7 @@ torchrun --nproc_per_node=1 \
 
 ```shell #test-result id="torchtitan-train-debug" fuzzy='xxx' fuzzy='...'
 [titan] ... - __main__ - INFO - torchtitan version: ...
-[titan] ... - torchtitan.config.override - INFO - [Override] npu_compat.npu_attention: model.layers.0.attention GQAttention.Config -> NpuGQAttention.Config
+[titan] ... - torchtitan.config.override - INFO - [Override] npu_compat.npu_attention: ... GQAttention.Config -> NpuGQAttention.Config ...
 [titan] ... - torchtitan.config.override - INFO - Applied 6 override(s)
 [titan] ... - torchtitan.observability.metrics - INFO - step: ...
 [titan] ... - torchtitan.trainer - INFO - Training completed
@@ -338,9 +343,9 @@ torchrun --nproc_per_node=1 \
 
 ### 多卡训练
 
-在 2 张 NPU 上用 `torchrun` 起真分布式训练，同样真跑 2 步：FSDP 把模型参数和优化器状态分片到两张卡，
-并叠 bf16 参数（`llama3_npu_debugmodel_bf16`）验证混合精度。`HCCL_NPU_SOCKET_PORT_RANGE` 用于错开两个 rank 的
-HCCL 端口（否则会报 `EI0020` 端口冲突）：
+在 2 张 NPU 上用 `torchrun` 起真分布式训练，同样真跑 2 步：TP=2 把模型张量切到两张卡
+（两张卡之间有 all-gather / reduce-scatter），并叠 bf16 参数（`llama3_npu_debugmodel_bf16_tp2`）
+验证混合精度。`HCCL_NPU_SOCKET_PORT_RANGE` 用于错开两个 rank 的 HCCL 端口（否则会报 `EI0020` 端口冲突）：
 
 ```shell #test id="torchtitan-train-2card"
 cd torchtitan && PYTHONPATH="$HOME/tt-npu-overrides" \
@@ -354,7 +359,7 @@ torchrun --nproc_per_node=2 \
     --tee 3 \
     -m torchtitan.train \
     --module npu_recipe \
-    --config llama3_npu_debugmodel_bf16 \
+    --config llama3_npu_debugmodel_bf16_tp2 \
     --override npu_compat.npu_attention \
     --output-dir /tmp/torchtitan-quickstart-2card
 ```
@@ -368,6 +373,15 @@ torchrun --nproc_per_node=2 \
 [default0]:[titan] ... - torchtitan.trainer - INFO - Training completed
 [default0]:[titan] ... - __main__ - INFO - Process group destroyed
 ...
+```
+
+```{admonition} Note
+:class: note
+这里用 TP 而不是「FSDP 分片到两张卡」：上游把 FLOPs 指标用 **float64** 张量在 data-parallel
+mesh 上做 all-reduce，而 A2/A3 的 HCCL 集合通信只支持 int8/16/32/64 与 fp16/fp32/bf16
+（FP64 只有 Ascend 950 有），所以任何 `data_parallel_shard_degree > 1` 的运行都会停在
+`RuntimeError: HCCL allreduce: Unsupported data type at::kDouble`。
+TP 把 data-parallel 度保持为 1，正好跳过这一步，同时两张卡之间照常通信。
 ```
 
 ## 外部链接

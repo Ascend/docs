@@ -16,22 +16,28 @@
 # and once from source (`git clone` at the latest release tag +
 # `uv pip install -e .`) — the training commands need the upstream
 # tree for the recipe-style config API (`--module X --config Y`) and the
-# `--override` mechanism. pytorch/torchtitan publishes GitHub
-# Releases, so the engine's default release_source=releases works — no
-# special source=tags override needed.
+# `--override` mechanism.  The guard always follows the upstream latest
+# release (no pinned ref): the doc resolves it at run time.
 #
-# torch 2.15.0 + torch_npu 2.15.0.dev20261116 (Ascend's nightly channel):
-# torchtitan v0.4.0 is developed against torch 2.15 (its own CI pins
-# torch==2.15.0) and uses torch-2.15-only APIs — the two
-# torch.distributed.pipelining symbols the optional Dist-MoE package
-# imports eagerly, and FSDP2's MixedPrecisionPolicy(param_dtype_override_fn=).
-# The newest *released* torch_npu is 2.14.0, which pins torch==2.14.0.*,
-# so the nightly build is the only one that matches torch 2.15.
-# torch_npu 2.14.0 requires CANN 9.2.0 (an older CANN 9.1.0 image fails
+# torch 2.15.0 + torch_npu 2.15.0 + triton-ascend 3.6.0.post3 are all
+# *released* (non-nightly) versions: the nightly channel rotates its
+# dev builds, so an exact pin into it breaks as soon as the build is
+# dropped (that is what killed the guard on 2026-12-22).  torch_npu
+# 2.15.0 pins torch==2.15.0.*, matching the CPU wheel below, and the
+# latest torchtitan release runs on that pair (verified on
+# hdc-stable-npu-1: torchtitan 0.5.0 + torch 2.15.0+cpu).
+# torch_npu 2.15.0 requires CANN 9.2.0 (an older CANN 9.1.0 image fails
 # with a missing libhccl.so / missing aclnn symbols), so the image below
-# is the 9.2.0 one. triton-ascend comes from Ascend's nightly channel
-# (its `/test` sub-path is gone) and is installed with --no-deps so the
-# CUDA-only community `triton` wheel never lands in the environment.
+# is the 9.2.0 one.  triton-ascend comes from the released channel
+# (`repository/pypi/simple`), installed with --no-deps so the CUDA-only
+# community `triton` wheel never lands in the environment.
+#
+# The doc's multi-card section uses TP=2 instead of FSDP sharding over
+# two data-parallel ranks: upstream reduces the model's FLOPs metric
+# with a float64 all-reduce over the DP mesh, and HCCL on A2/A3 has no
+# FP64 collective (FP64 only exists on Ascend 950), so any run with
+# data_parallel_shard_degree > 1 dies with
+# `HCCL allreduce: Unsupported data type at::kDouble`.
 
 name: torchtitan-quick-start
 
