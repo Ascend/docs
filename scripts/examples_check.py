@@ -10,16 +10,17 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 import yaml
 
-API_BASE = 'https://api.github.com'
+API_BASE = 'https://api.github.com/repos'
 TEMPLATE_USES = 'examples-template.yml'
 LEGACY_DIRECTORY_UNITS = ('directories', 'mixed')
-FETCH_RETRY_WAIT_SECONDS = 10
 INTER_PROJECT_PAUSE_SECONDS = 0.5
-HTTP_TIMEOUT_SECONDS = 60
 CLONE_TIMEOUT_SECONDS = 300
 ANNOTATION_LIMIT = 20
 
@@ -33,7 +34,7 @@ class ConfigError(Exception):
 
 
 class FetchError(Exception):
-    """Upstream fetch failed after retry -> error(fetch-failed)."""
+    """Upstream metadata could not be fetched."""
 
 
 class ScanRootMissing(Exception):
@@ -326,28 +327,34 @@ def _entry_matches(entry: str, units: list[str]) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# fetch layer (curl; retry once per §2.3; clone fallback on truncation)
+# upstream tree lookup
 # ---------------------------------------------------------------------------
 
-def _http_json(url: str, token: str | None):
-    command = ['curl', '-sSL', '--max-time', str(HTTP_TIMEOUT_SECONDS)]
-    if token:
-        command += ['-H', f'Authorization: Bearer {token}']
-    command += ['-H', 'User-Agent: examples-check',
-                '-o', '-', '-w', '\n%{http_code}', url]
-    try:
-        proc = subprocess.run(command, capture_output=True, text=True,
-                              timeout=HTTP_TIMEOUT_SECONDS + 10)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        raise FetchError(f'http request failed: {exc}') from exc
-    if proc.returncode != 0:
-        raise FetchError(f'curl exited {proc.returncode}')
-    body, _, status = proc.stdout.rpartition('\n')
-    try:
-        payload = json.loads(body) if body.strip() else None
-    except json.JSONDecodeError as exc:
-        raise FetchError(f'invalid JSON from {url}: {exc}') from exc
-    return int(status or 0), payload
+def _http_json(path: str, token: str | None, *, allow_missing: bool = False) -> dict | None:
+    """Try the job token first, then retry the same public URL anonymously once."""
+    credentials = (token, None) if token else (None,)
+    for credential in credentials:
+        request = Request(f'{API_BASE}/{path}', headers={'User-Agent': 'examples-check'})
+        if credential:
+            request.add_unredirected_header('Authorization', f'Bearer {credential}')
+        try:
+            with urlopen(request, timeout=60) as response:
+                data = json.load(response)
+                if not isinstance(data, dict):
+                    raise ValueError('expected a JSON object')
+                return data
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 404 and allow_missing:
+                return None
+            reason = f'HTTP {exc.code}'
+        except (OSError, HTTPException, ValueError) as exc:
+            reason = type(exc).__name__
+        if not credential:
+            raise FetchError(f'{path}: {reason}')
+        print(f'{path}: {reason}, retrying anonymously', file=sys.stderr)
+        # An anonymous 404 after a failed request does not prove there is no release.
+        allow_missing = False
 
 
 def _walk_clone(repo: str, ref: str) -> tuple[list[str], str]:
@@ -379,26 +386,16 @@ def fetch_tree(repo: str, default_branch: str,
     so prefer_release=False resolves the actual default branch from the
     repo metadata instead of trusting the workflow's default_branch input.
     """
-    ref = default_branch
-    ref_source = 'default-branch'
+    ref, ref_source = default_branch, 'default-branch'
     if prefer_release:
-        status, payload = _http_json(f'{API_BASE}/repos/{repo}/releases/latest',
-                                     token)
-        if status == 200 and isinstance(payload, dict) and payload.get('tag_name'):
-            ref = str(payload['tag_name'])
-            ref_source = 'release'
-        elif status != 404:
-            raise FetchError(f'releases/latest returned HTTP {status}')
+        release = _http_json(f'{repo}/releases/latest', token, allow_missing=True)
+        if release is not None:
+            ref, ref_source = release.get('tag_name'), 'release'
     else:
-        status, payload = _http_json(f'{API_BASE}/repos/{repo}', token)
-        if status != 200 or not isinstance(payload, dict) \
-                or not payload.get('default_branch'):
-            raise FetchError(f'repos/{repo} returned HTTP {status}')
-        ref = str(payload['default_branch'])
-    status, payload = _http_json(
-        f'{API_BASE}/repos/{repo}/git/trees/{ref}?recursive=1', token)
-    if status != 200 or not isinstance(payload, dict):
-        raise FetchError(f'trees/{ref} returned HTTP {status}')
+        ref = _http_json(repo, token).get('default_branch')
+    if not isinstance(ref, str) or not ref or '\n' in ref or '\r' in ref:
+        raise FetchError(f'{repo}: invalid {ref_source} ref')
+    payload = _http_json(f'{repo}/git/trees/{ref}?recursive=1', token)
     if payload.get('truncated'):
         paths, tree_sha = _walk_clone(repo, ref)
         return {'paths': paths, 'ref': ref, 'ref_source': ref_source,
@@ -407,19 +404,6 @@ def fetch_tree(repo: str, default_branch: str,
              if entry.get('type') == 'blob']
     return {'paths': paths, 'ref': ref, 'ref_source': ref_source,
             'tree_sha': str(payload.get('sha') or '')}
-
-
-def fetch_tree_with_retry(repo: str, default_branch: str, token: str | None,
-                          prefer_release: bool = True) -> dict:
-    try:
-        return fetch_tree(repo, default_branch, token, prefer_release)
-    except FetchError as first:
-        time.sleep(FETCH_RETRY_WAIT_SECONDS)
-        try:
-            return fetch_tree(repo, default_branch, token, prefer_release)
-        except FetchError as second:
-            raise FetchError(
-                f'fetch failed after retry: {first}; {second}') from second
 
 
 # ---------------------------------------------------------------------------
@@ -595,7 +579,7 @@ def run(args: argparse.Namespace) -> int:
     thin = load_thin_workflows(workflows_dir)
     if not thin:
         raise FatalError(f'no workflow under {workflows_dir} calls the engine')
-    token = args.token or os.environ.get('GH_TOKEN') or None
+    token = args.token
 
     names = sorted(thin)
     projects: list[dict] = []
@@ -606,7 +590,7 @@ def run(args: argparse.Namespace) -> int:
         prefer_release = not info.get('examples_repo')
 
         def fetcher(repo: str, branch: str, _t=token, _p=prefer_release) -> dict:
-            return fetch_tree_with_retry(repo, branch, _t, _p)
+            return fetch_tree(repo, branch, _t, _p)
         manifest_path = projects_root / name / 'examples_manifest.yaml'
         if not manifest_path.is_file():
             scan_repo = info.get('examples_repo') or info.get('upstream_repo') or ''
@@ -639,7 +623,7 @@ def main(argv: list[str] | None = None) -> None:
                         help='Directory holding <name>/examples_manifest.yaml per project')
     parser.add_argument('--output', default='result.json',
                         help='Path of the aggregate result.json')
-    parser.add_argument('--token', default='',
+    parser.add_argument('--token', default=os.environ.get('GH_TOKEN'),
                         help='GitHub token (defaults to $GH_TOKEN)')
     args = parser.parse_args(argv)
     try:
