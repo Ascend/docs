@@ -35,6 +35,7 @@ if [[ ! -f "$LAUNCH_PATH" ]]; then
   exit 1
 fi
 
+export HF_DATASETS_OFFLINE=1
 mkdir -p "$CI_OUTPUT_DIR"
 
 if command -v python3 >/dev/null 2>&1; then
@@ -72,12 +73,20 @@ tokens = []
 for item in items:
     if not isinstance(item, str) or not item.strip():
         raise SystemExit('OVERLAY_ARGS items must be non-empty strings')
-    tokens.extend(shlex.split(os.path.expandvars(item), posix=True))
+    for token in shlex.split(item, posix=True):
+        value = os.path.expandvars(token)
+        if '${' in value:
+            raise SystemExit(f'Unresolved overlay variable: {token}')
+        local_input = token.startswith('${DIFFUSERS_DATASETS}/') or token.endswith(('_PATH}', '_DIR}'))
+        if local_input and token != '${CI_OUTPUT_DIR}' and not os.path.exists(value):
+            raise SystemExit(f'Missing input for {token}: {value}')
+        tokens.append(value)
 print(' '.join(shlex.quote(token) for token in tokens))
 PY
 }
 
-eval "EXTRA_ARGS=( $(expand_overlay) )"
+overlay=$(expand_overlay)
+eval "EXTRA_ARGS=( $overlay )"
 
 echo "running $LAUNCH_PATH with ${#EXTRA_ARGS[@]} overlay args"
 if ((${#EXTRA_ARGS[@]})); then
