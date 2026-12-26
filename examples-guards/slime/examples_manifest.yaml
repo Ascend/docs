@@ -1,102 +1,178 @@
-version: 1
 scan:
   root: examples
-  include_extensions: ['.sh', '.py']
+  include_extensions: ['.py', '.sh']
   exclude:
+    # 示例包初始化文件。
     - examples/__init__.py
-    - examples/geo3k_vlm_multi_turn/__init__.py
-    - examples/multi_agent/__init__.py
-    - examples/strands_sglang/__init__.py
+    # 编码智能体的生成回调。
     - examples/coding_agent_rl/generate.py
+    # 在沙箱中准备任务并为代码变更评分。
     - examples/coding_agent_rl/swe.py
+    # Geo3K 多轮示例包初始化文件。
+    - examples/geo3k_vlm_multi_turn/__init__.py
+    # 多轮交互环境的基类。
     - examples/geo3k_vlm_multi_turn/base_env.py
+    # Geo3K 环境与工具反馈实现。
     - examples/geo3k_vlm_multi_turn/env_geo3k.py
+    # 多轮训练入口加载的自定义生成回调。
     - examples/geo3k_vlm_multi_turn/rollout.py
+    # 多智能体示例包初始化文件。
+    - examples/multi_agent/__init__.py
+    # 多智能体编排与奖励分配。
     - examples/multi_agent/agent_system.py
+    # 各智能体的提示词模板。
     - examples/multi_agent/prompts.py
+    # 由多智能体训练脚本注册的生成回调。
     - examples/multi_agent/rollout_with_multi_agents.py
+    # ReTool 的生成与奖励回调。
     - examples/retool/generate_with_retool.py
+    # 将原始 DAPO 数据转换为训练用 JSONL 的工具。
     - examples/retool/rl_data_preprocess.py
+    # ReTool SFT 启动前的数据预处理步骤。
     - examples/retool/sft_data_processing.py
+    # ReTool 调用的 Python 工具执行环境。
     - examples/retool/tool_sandbox.py
+    # Search-R1 的生成与奖励回调。
     - examples/search-r1/generate_with_search.py
+    # Google 搜索客户端。
     - examples/search-r1/google_search_server.py
+    # 本地检索服务的索引和语料下载工具。
     - examples/search-r1/local_dense_retriever/download.py
+    # Search-R1 训练依赖的本地检索服务。
     - examples/search-r1/local_dense_retriever/retrieval_server.py
+    # 本地检索服务的请求客户端。
     - examples/search-r1/local_search_server.py
+    # 问答任务的精确匹配评分函数。
     - examples/search-r1/qa_em_format.py
+    # Strands 示例包初始化文件。
+    - examples/strands_sglang/__init__.py
+    # Strands 的生成与奖励回调。
     - examples/strands_sglang/generate_with_strands.py
+    # Strands 调用的 Python 子进程解释器。
     - examples/strands_sglang/subprocess_interpreter.py
+    # τ-bench 模拟用户和生成回调。
     - examples/tau-bench/generate_with_tau.py
+    # 工具调用格式转换。
     - examples/tau-bench/openai_tool_adapter.py
+    # SGLang 工具调用解析器。
     - examples/tau-bench/sglang_tool_parser.py
+    # 从 τ-bench 任务生成训练和评测输入。
     - examples/tau-bench/tau1_mock.py
+    # 增量分词工具。
     - examples/tau-bench/token_delta.py
+    # τ-bench 智能体实现。
     - examples/tau-bench/trainable_agents.py
+    # 训练入口指定的重要性采样校正函数。
     - examples/train_infer_mismatch_helper/mis.py
+
 supported:
+  # 用 Qwen2.5-0.5B-Instruct 跑 3 轮全异步 GRPO，1 卡训练、3 卡持续生成。
   - path: examples/fully_async/run-qwen2.5-0.5B-fully_async.sh
-    profile: qwen25_05b_fully_async
+    profile: fully_async_qwen2_5_0_5b
     runner: linux-aarch64-a2-4
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    image: &a2_image swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-slime-ascend:main-latest
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    npu_devices: '0,1,2,3'
-    timeout_minutes: 60
-  # 单轮 smoke：ReTool SFT。
-  - path: examples/retool/retool_qwen3_4b_sft.sh
-    profile: retool_qwen3_4b_sft
-    runner: linux-aarch64-a2-4
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    npu_devices: '0,1,2,3'
-    timeout_minutes: 60
-  # 单步 MIS：A2 八卡分开训练和推理，A3 四卡共用。
-  - path: examples/train_infer_mismatch_helper/run-qwen3-4b-mis.sh
-    profile: qwen3_4b_mis
+    a3_image: &a3_image swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-slime-ascend:main-a3-20261208104456
+    timeout_minutes: 120
+
+  # 验证 Qwen3.5 门控注意力、张量并行和激活重计算下的全异步 GRPO，4 卡训练、4 卡生成。
+  - path: examples/fully_async/run-qwen3.5-9B-fully_async.sh
+    profile: fully_async_qwen3_5_9b
     runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 使用 ReTool-SFT 的真实工具调用对话进行监督微调。
+  - path: examples/retool/retool_qwen3_4b_sft.sh
+    profile: retool_sft
+    runner: linux-aarch64-a2-8
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 从上游指定的 SFT 权重开始，调用 Python 工具完成多轮强化学习。
+  - path: examples/retool/retool_qwen3_4b_rl.sh
+    profile: retool_rl
+    runner: linux-aarch64-a2-4
+    image: *a2_image
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    timeout_minutes: 60
-  # 每套数据评测一条样本：AIME、GPQA、IFBench。
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 按 multi_task.yaml 分别评测 AIME、GPQA 和 IFBench。
   - path: examples/eval_multi_task/multi_task.sh
     profile: eval_multi_task
     runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    timeout_minutes: 60
-  # 一轮训练，验收时检查对本地模拟检索服务的实际请求。
-  - path: examples/search-r1/run_qwen2.5_3B.sh
-    profile: search_r1_qwen25_3b
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 加载 mis.yaml 和上游 MIS 回调，校正训练与推理的采样偏差。
+  - path: examples/train_infer_mismatch_helper/run-qwen3-4b-mis.sh
+    profile: mis
     runner: linux-aarch64-a2-8
-    image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.12
-    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-4
-    a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
-    timeout_minutes: 60
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 用 Megatron 加载教师模型做在线蒸馏，8 卡节点上 2 卡训练、4 卡生成。
+  - path: examples/on_policy_distillation/run-qwen3-8B-opd-megatron.sh
+    profile: opd_megatron
+    runner: linux-aarch64-a2-8
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 通过 Strands 与 SGLang 执行工具调用和多轮生成。
+  - path: examples/strands_sglang/strands_qwen3_8b.sh
+    profile: strands_sglang
+    runner: linux-aarch64-a2-8
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 验证求解、改写和选择三个智能体协同生成与计算奖励的流程。
+  - path: examples/multi_agent/run-qwen3-30B-A3B-multi-agent.sh
+    profile: multi_agent
+    runner: linux-aarch64-a2-8
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 在 Geo3K 上使用 Qwen3.5-35B-A3B 完成单轮图文推理训练与评测。
+  - path: examples/geo3k_vlm/run_geo3k_qwen35.sh
+    profile: geo3k_vlm
+    runner: linux-aarch64-a2-8
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
+
+  # 使用 Geo3K 多轮交互环境、工具反馈和上游生成回调训练视觉语言模型。
+  - path: examples/geo3k_vlm_multi_turn/run_geo3k_vlm_multi_turn.py
+    profile: geo3k_vlm_multi_turn
+    runner: linux-aarch64-a2-8
+    image: *a2_image
+    a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-8
+    a3_image: *a3_image
+    timeout_minutes: 120
 
 unsupported:
-  # A3 通过 hf-mirror.com 下载 ReTool RL 所需的 SFT 权重超时。
-  - examples/retool/retool_qwen3_4b_rl.sh
-  # 待复测 Qwen3.5 的 BF16 GDN 内核路径。
-  - examples/fully_async/run-qwen3.5-9B-fully_async.sh
-  # 待验证 8 卡 VLM 训练及其 GDN 内核路径。
-  - examples/geo3k_vlm/run_geo3k_qwen35.sh
-  # 待验证 VLM 多轮交互和 GDN 内核路径。
-  - examples/geo3k_vlm_multi_turn/run_geo3k_vlm_multi_turn.py
-  # 待复测 8 卡权重转换与多 Agent 训练。
-  - examples/multi_agent/run-qwen3-30B-A3B-multi-agent.sh
-  # 待验证 Megatron 教师模型的加载与蒸馏。
-  - examples/on_policy_distillation/run-qwen3-8B-opd-megatron.sh
-  # 待验证 8 卡独立教师服务与蒸馏。
-  - examples/on_policy_distillation/run-qwen3-8B-opd.sh
-  # 待验证 Strands Agent 的工具调用与训练。
-  - examples/strands_sglang/strands_qwen3_8b.sh
-  # 需要多节点与 E2B 沙箱服务，当前 CI 缺少相应资源和凭据。
+  # 依赖多节点 Ray 集群、SWE 沙箱网关和外部编码智能体，单机作业无法直接启动。
   - examples/coding_agent_rl/run_qwen36_35b_a3b_swe_8nodes.sh
-  # 上游跨节点权重同步需要独立的训练、推理卡池及共享存储。
+  # 固定使用 2 × 8 卡训练和独立的 16 卡推理池，依赖跨节点共享目录。
   - examples/delta_weight_sync/run-glm4.7-30B-A3B-delta.sh
-  # 用户模拟依赖 Gemini API，当前 CI 未配置该服务。
+  # 仅用 CUDA_VISIBLE_DEVICES=7 隔离教师服务，未提供独立指定教师 NPU 的入口。
+  - examples/on_policy_distillation/run-qwen3-8B-opd.sh
+  # 默认检索服务要求 CUDA 和 GPU FAISS，切换 Google 后端需修改生成回调。
+  - examples/search-r1/run_qwen2.5_3B.sh
+  # 用户模拟器依赖外部 Gemini 服务和凭证，上游要求在生成回调中配置。
   - examples/tau-bench/run_qwen3_4B.sh
