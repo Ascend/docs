@@ -1,230 +1,189 @@
-"""Prepare the current example’s datasets on the shared volume during setup."""
+"""Resolve original dataset files in SDK caches before the offline training step."""
 
-import io
 import json
 import os
-import tarfile
-import tempfile
 from pathlib import Path
-from uuid import uuid4
 
-from filelock import FileLock
+from huggingface_hub import hf_hub_download, snapshot_download
 
-ROOT = (
-    Path(os.environ.get("HF_HOME", "~/.cache/huggingface")).expanduser().resolve()
-    / "diffusers/datasets/v1"
-)
-VIDEO = "Wild-Heart/Disney-VideoGeneration-Dataset"
-LCM = "laion/conceptual-captions-12m-webdataset"
-# Only retain columns actually consumed by the examples. PickAScore uses validation.
-TABLES = {
-    "lambdalabs/naruto-blip-captions": "image text",
-    "hf-internal-testing/dummy_image_text_data": "image text",
-    "hf-internal-testing/dummy_image_class_data": "image",
-    "hf-internal-testing/fill10": "image conditioning_image text",
-    "fusing/instructpix2pix-1000-samples": "input_image edited_image edit_prompt",
-    "instruction-tuning-sd/cartoonization": "original_image cartoonized_image edit_prompt",
-    "kashif/pickascore": "jpg_0 jpg_1 label_0 caption",
-    "linoyts/3d_icon": "image prompt",
-    "uoft-cs/cifar10": "img label",
-    "Salesforce/wikitext": "text",
+# Manifest variable -> Hub repository. Keep the dataset card with the data:
+# load_dataset uses its split definitions, image features and column types.
+DATASETS = {
+    "DOG_EXAMPLE_PATH": "diffusers/dog-example",
+    "CAT_TOY_EXAMPLE_PATH": "diffusers/cat_toy_example",
+    "NOUNS_DATASET_PATH": "m1guelpf/nouns",
+    "NARUTO_DATASET_PATH": "lambdalabs/naruto-blip-captions",
+    "IMAGE_TEXT_DATASET_PATH": "hf-internal-testing/dummy_image_text_data",
+    "IMAGE_CLASS_DATASET_PATH": "hf-internal-testing/dummy_image_class_data",
+    "FILL10_DATASET_PATH": "hf-internal-testing/fill10",
+    "PIX2PIX_DATASET_PATH": "fusing/instructpix2pix-1000-samples",
+    "CARTOON_DATASET_PATH": "instruction-tuning-sd/cartoonization",
+    "PICKASCORE_DATASET_PATH": "kashif/pickascore",
+    "ICON_DATASET_PATH": "linoyts/3d_icon",
+    "CIFAR10_DATASET_PATH": "uoft-cs/cifar10",
+    "WIKITEXT_DATASET_PATH": "Salesforce/wikitext",
+    "DISNEY_DATASET_PATH": "Wild-Heart/Disney-VideoGeneration-Dataset",
+    "POTATO_DATASET_PATH": "gzguevara/mr_potato_head_masked",
+    "CAT_TOY_DATASET_PATH": "gzguevara/cat_toy_masked",
+    "CC12M_SHARD_PATH": "laion/conceptual-captions-12m-webdataset",
+    "ORPO_SHARD_PATH": "sayakpaul/pickapic_v2_webdataset",
+    "LAION_DATASET_PATH": "jasonhuang23/laion_small_test",
 }
-SOURCES = (*TABLES, VIDEO, LCM)
+
+# The two large WDS sources are read as complete, unmodified upstream shards.
+SHARDS = {
+    "CC12M_SHARD_PATH": ("data/00000.tar", 1102499840),
+    "ORPO_SHARD_PATH": ("00000.tar", 879421440),
+}
+WIKITEXT_CONFIG = "wikitext-2-raw-v1"
+JPEG_COUNTS = {"DOG_EXAMPLE_PATH": 5, "CAT_TOY_EXAMPLE_PATH": 6}
 
 
-def split(repo):
-    return "validation" if repo == "kashif/pickascore" else "train"
+def present(path):
+    return path.is_file() and path.stat().st_size > 0
 
 
-def check(repo, folder=None):
-    """Validate both existing and staged data without contacting a Hub."""
-    folder = folder or ROOT / repo
-    try:
-        if repo == VIDEO:
-            videos = (folder / "videos.txt").read_text().splitlines()
-            prompts = (folder / "prompt.txt").read_text().splitlines()
-            if (
-                len(videos) < 2
-                or len(videos) != len(prompts)
-                or any(not (folder / v).stat().st_size for v in videos)
-            ):
-                raise ValueError("invalid video list")
-        elif repo == LCM:
-            with tarfile.open(folder / "00000.tar") as tar:
-                if len(tar.getmembers()) < 6:
-                    raise ValueError("empty shard")
-        else:
-            import pyarrow.parquet as pq
-
-            table = pq.ParquetFile(folder / f"{split(repo)}.parquet")
-            missing = set(TABLES[repo].split()) - set(table.schema_arrow.names)
-            # SDXL ControlNet selects range(4) before preprocessing.
-            min_rows = 4 if repo == "hf-internal-testing/fill10" else 2
-            if missing or table.metadata.num_rows < min_rows:
-                raise ValueError(f"missing columns {missing} or insufficient rows")
-    except (OSError, ValueError, tarfile.TarError) as exc:
-        raise RuntimeError(f"{repo} missing or invalid at {folder}: {exc}") from exc
+def complete_split(folder, split):
+    # Older CI jobs downloaded only train-00000, even for multi-shard datasets.
+    files = sorted(folder.glob(f"{split}*-of-*.parquet"))
+    for i, path in enumerate(files):
+        if f"-{i:05d}-of-{len(files):05d}" not in path.name or not present(path):
+            return False
+    return bool(files)
 
 
-def prepare_table(repo, folder):
-    if repo == "kashif/pickascore":
-        # Avoid leaving a threaded Arrow scanner active at interpreter shutdown.
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-        from huggingface_hub import HfFileSystem
-
-        fs = HfFileSystem()
-        (path,) = fs.glob(f"datasets/{repo}/validation*.parquet")
-        with fs.open(path, "rb") as src:
-            batch = next(pq.ParquetFile(src).iter_batches(
-                batch_size=8, columns=TABLES[repo].split(), use_threads=False
-            ))
-        pq.write_table(pa.Table.from_batches([batch]), folder / "validation.parquet")
-        return
-
-    from datasets import Dataset, load_dataset
-    from PIL import Image
-
-    config = "wikitext-2-raw-v1" if repo == "Salesforce/wikitext" else None
-    try:
-        stream = load_dataset(
-            repo, config, split=split(repo), streaming=True, trust_remote_code=False
+def complete(root, key):
+    if key in JPEG_COUNTS:
+        images = list(root.glob("*.jpeg"))
+        return len(images) >= JPEG_COUNTS[key] and all(map(present, images))
+    if key == "LAION_DATASET_PATH":
+        return all(present(root / f"part_1/{i:05d}.tar") for i in range(4))
+    if key == "DISNEY_DATASET_PATH":
+        if not all(present(root / f) for f in ("videos.txt", "prompt.txt")):
+            return False
+        names = (root / "videos.txt").read_text().splitlines()
+        prompts = (root / "prompt.txt").read_text().splitlines()
+        return len(names) == len(prompts) and all(
+            present(root / name.strip()) for name in names
         )
-    except (ValueError, RuntimeError):
-        # For script-backed datasets use Hub-converted Parquet without executing repo code.
-        from huggingface_hub import HfApi, hf_hub_url
-
-        rev = "refs/convert/parquet"
-        paths = HfApi().list_repo_files(repo, repo_type="dataset", revision=rev)
-        prefix = f"{config or 'default'}/{split(repo)}/"
-        first = next(
-            (
-                p
-                for p in sorted(paths)
-                if p.startswith(prefix) and p.endswith(".parquet")
-            ),
-            None,
+    if key == "ICON_DATASET_PATH":
+        metadata = root / "metadata.jsonl"
+        return present(metadata) and all(
+            present(root / json.loads(line)["file_name"])
+            for line in metadata.read_text().splitlines()
         )
-        if not first:
-            raise ValueError(f"No converted Parquet file for {repo} under {prefix}")
-        url = hf_hub_url(repo, first, repo_type="dataset", revision=rev)
-        stream = load_dataset("parquet", data_files=url, split="train", streaming=True)
-
-    rows = []
-    for item in stream:
-        row = {k: item[k] for k in TABLES[repo].split()}
-        if config and not row["text"].strip():
-            continue
-        for key, value in row.items():
-            if isinstance(value, Image.Image):
-                # Detach PIL filenames from the SDK cache.
-                row[key] = value.convert("RGB")
-        rows.append(row)
-        if len(rows) == 8:
-            break
-    if not rows:
-        raise ValueError(f"No usable rows in {repo}")
-    Dataset.from_list(rows).to_parquet(folder / f"{split(repo)}.parquet")
-
-
-def prepare_video(folder):
-    from huggingface_hub import hf_hub_download
-
-    def fetch(name):
-        return Path(hf_hub_download(VIDEO, name, repo_type="dataset"))
-
-    names = fetch("videos.txt").read_text().splitlines()[:4]
-    captions = fetch("prompt.txt").read_text().splitlines()[:4]
-    for i, name in enumerate(names):
-        (folder / f"{i}.mp4").write_bytes(fetch(name.strip()).read_bytes())
-    (folder / "videos.txt").write_text("".join(f"{i}.mp4\n" for i in range(len(names))))
-    (folder / "prompt.txt").write_text("\n".join(captions) + "\n")
-
-
-def prepare_lcm(folder):
-    import requests
-    from PIL import Image
-
-    # ResampledShards loops over this local tar. Keep only samples passing SDXL's size filter.
-    url = f"https://www.modelscope.cn/datasets/{LCM}/resolve/master/data/00000.tar"
-    with (
-        requests.get(url, stream=True, timeout=120) as response,
-        tarfile.open(folder / "00000.tar", "w") as out,
+    if key == "PICKASCORE_DATASET_PATH":
+        return complete_split(root, "validation")
+    if key == "WIKITEXT_DATASET_PATH":
+        return all(complete_split(root, s) for s in ("train", "test", "validation"))
+    if not present(root / "README.md"):
+        return False
+    if key in ("NARUTO_DATASET_PATH", "NOUNS_DATASET_PATH") and not present(
+        root / "dataset_infos.json"
     ):
-        response.raise_for_status()
-        sample = {}
-        previous = None
-        count = 0
-        with tarfile.open(fileobj=response.raw, mode="r|*") as src:
-            for member in src:
-                key, _, ext = member.name.rpartition(".")
-                if key != previous:
-                    sample = {}
-                    previous = key
-                if not member.isfile() or ext not in ("jpg", "txt", "json"):
-                    continue
-                sample[ext] = src.extractfile(member).read()
-                if len(sample) != 3:
-                    continue
-                meta = json.loads(sample["json"])
-                with Image.open(io.BytesIO(sample["jpg"])) as image:
-                    w, h = image.size
-                    image.verify()
-                w = int(meta.get("width") or w)
-                h = int(meta.get("height") or h)
-                if min(w, h) < 700 or (meta.get("pwatermark") or 0) > 0.5:
-                    continue
-                meta.update(width=w, height=h)
-                sample["json"] = json.dumps(meta).encode()
-                for suffix, data in sample.items():
-                    info = tarfile.TarInfo(f"{count:06d}.{suffix}")
-                    info.size = len(data)
-                    out.addfile(info, io.BytesIO(data))
-                count += 1
-                if count == 8:
-                    break
-        if count < 2:
-            raise ValueError("not enough eligible LCM samples")
+        return False
+    folder = root / ("plain_text" if key == "CIFAR10_DATASET_PATH" else "data")
+    if key in ("POTATO_DATASET_PATH", "CAT_TOY_DATASET_PATH", "CIFAR10_DATASET_PATH"):
+        if not complete_split(folder, "test"):
+            return False
+    return complete_split(folder, "train")
 
 
-def ensure(repo):
-    target = ROOT / repo
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # Concurrent A2/A3 matrix jobs must not publish overlapping partial files.
-    with FileLock(str(target) + ".lock", timeout=1800):
-        if target.exists():
-            try:
-                check(repo)
-                print(f"Using cached dataset: {target}", flush=True)
-                return
-            except RuntimeError as exc:
-                print(f"Rebuilding invalid dataset: {exc}", flush=True)
-        print(f"Preparing {repo} -> {target}", flush=True)
-        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-            stage = Path(tmp) / "data"
-            stage.mkdir()
-            if repo == VIDEO:
-                prepare_video(stage)
-            elif repo == LCM:
-                prepare_lcm(stage)
-            else:
-                prepare_table(repo, stage)
-            check(repo, stage)
-            # Preserve invalid data for diagnosis. Never remove a shared cache on failure.
-            if target.exists():
-                target.rename(target.with_name(f".{target.name}.invalid-{uuid4().hex}"))
-            stage.rename(target)
+def shard(key, snapshots, download):
+    repo = DATASETS[key]
+    name, size = SHARDS[key]
+    for root in snapshots:
+        path = root / name
+        if path.is_file() and path.stat().st_size == size:
+            return path
+
+    fallback = None
+    if key == "CC12M_SHARD_PATH":
+        from modelscope.hub.file_download import dataset_file_download
+        from modelscope.utils.file_utils import get_dataset_cache_dir
+
+        path = Path(get_dataset_cache_dir(repo)) / name
+        if path.is_file() and path.stat().st_size == size:
+            return path
+
+        def fallback():
+            return dataset_file_download(repo, name, revision="master")
+
+    path = Path(
+        download(hf_hub_download, repo, name, repo_type="dataset", last_try=fallback)
+    )
+    if path.stat().st_size != size:
+        raise RuntimeError(f"Unexpected shard size: {path}")
+    return path
 
 
-def prepare(args):
-    prefix = "${DIFFUSERS_DATASETS}/"
-    needed = {
-        arg.split(prefix, 1)[1].removesuffix("/00000.tar")
-        for arg in args
-        if prefix in arg
-    }
-    for repo in sorted(needed):
-        if repo not in SOURCES:
-            raise ValueError(f"Unknown dataset: {repo}")
-        ensure(repo)
-    return bool(needed)
+def image_directory(folder):
+    # These loaders open every directory entry. A shared snapshot can already
+    # contain .gitattributes even if we request only JPEGs. Link all originals
+    # in that case, leaving the shared cache untouched.
+    if all(p.suffix == ".jpeg" for p in folder.iterdir()):
+        return folder
+    links = (
+        Path(os.environ["GITHUB_WORKSPACE"])
+        / "ci_patch"
+        / folder.parent.parent.name
+        / folder.name
+    )
+    links.mkdir(parents=True, exist_ok=True)
+    for image in folder.glob("*.jpeg"):
+        link = links / image.name
+        if not link.is_symlink():
+            link.symlink_to(image.absolute())
+    return links
+
+
+def resolve(key, snapshots, download):
+    if key in SHARDS:
+        return shard(key, snapshots, download)
+    repo = DATASETS[key]
+    subdir = WIKITEXT_CONFIG if key == "WIKITEXT_DATASET_PATH" else ""
+    for root in snapshots:
+        folder = root / subdir
+        if complete(folder, key):
+            break
+    else:
+        patterns = [f"{subdir}/*"] if subdir else None
+        if key == "LAION_DATASET_PATH":
+            patterns = ["part_1/*.tar"]
+        elif key in JPEG_COUNTS:
+            patterns = ["*.jpeg"]
+        folder = (
+            Path(
+                download(
+                    snapshot_download,
+                    repo,
+                    repo_type="dataset",
+                    allow_patterns=patterns,
+                )
+            )
+            / subdir
+        )
+        if not complete(folder, key):
+            raise RuntimeError(f"Incomplete dataset {repo} at {folder}")
+    return image_directory(folder) if key in JPEG_COUNTS else folder
+
+
+def realfill():
+    from datasets import DownloadConfig, DownloadManager
+
+    # Official README example. A pinned archive can be reused without a network probe.
+    rev = "9d8d335324a4cbdce6c635268a87666092ecc74f"
+    manager = DownloadManager(
+        download_config=DownloadConfig(use_etag=False, max_retries=2)
+    )
+    archive = manager.download_and_extract(
+        f"https://codeload.github.com/thuanz123/realfill/zip/{rev}"
+    )
+    root = Path(archive) / f"realfill-{rev}/data/flowerwoman"
+    refs = list((root / "ref").glob("*.jpg"))
+    if len(refs) != 3 or not all(
+        present(p)
+        for p in [*refs, root / "target/target.png", root / "target/mask.png"]
+    ):
+        raise RuntimeError(f"Incomplete RealFill data at {root}")
+    return root

@@ -46,7 +46,7 @@ scan:
     - examples/discrete_diffusion/sample_llada2.py
 
 supported:
-  # setup 按需下载真实数据子集到共享卷，运行阶段只读本地路径。
+  # setup 准备标准缓存，训练直接读取原始数据，通过用例参数限制样本数或步数。
 
   # FLUX.2 Klein 4B LoRA（t2i）。传 --enable_npu_flash_attention 走
   # transformer.set_attention_backend("_native_npu")；模型非 gated，setup 预下 ~15GB。
@@ -60,7 +60,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${FLUX2_KLEIN_MODEL_PATH}
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --train_batch_size 1
@@ -80,7 +80,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${COGVIDEOX_I2V_MODEL_PATH}
-      - --instance_data_root ${DIFFUSERS_DATASETS}/Wild-Heart/Disney-VideoGeneration-Dataset
+      - --instance_data_root ${DISNEY_DATASET_PATH}
       - --caption_column prompt.txt
       - --video_column videos.txt
       - --max_num_frames 9
@@ -104,18 +104,17 @@ supported:
     overlay_args:
       - --pretrained_prior_model_name_or_path ${KANDINSKY_PRIOR_PATH}
       - --pretrained_decoder_model_name_or_path ${KANDINSKY_DECODER_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 512
       - --train_batch_size 1
       - --mixed_precision bf16
       - --max_train_steps 2
     timeout_minutes: 360
-  # ControlNet webdataset（SDXL）。webdataset 钉 0.2.86（vendored 旧 tar 迭代器
-  # 在新版 KeyError）；shard 由 setup 合成 1024 样本（shuffle 缓冲写死 1000，
-  # 样本不足第一个 batch 永远不来）。单卡 fp16 在 optimizer.step 常驻 ~26.6GB
-  # 必炸（与分辨率无关），改双卡 ZeRO-2 + bf16（fp16 在 DS 反向有 aclnn 前科）。
-  # 训练管线用 ResampledShards（不按 rank 切分），单 shard 双卡各自可读。
+  # ControlNet WebDataset 使用 LAION 小数据集的全部 4 个原始分片。
+  # 读取 original_width / original_height / pwatermark，训练时生成 Canny 控制图。
+  # 两卡 ZeRO-2 + bf16，避免单卡 optimizer.step 显存不足。
   - path: examples/research_projects/controlnet/train_controlnet_webdataset.py
     profile: diffusers-controlnet-wds
     launcher: accelerate-deepspeed
@@ -127,18 +126,17 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
-      - --train_shards_path_or_url ${CONTROLNET_WDS_SHARDS}
-      - --eval_shards_path_or_url ${CONTROLNET_WDS_SHARDS}
-      - --max_train_samples 1024
+      - --train_shards_path_or_url ${LAION_DATASET_PATH}/part_1/{00000..00003}.tar
+      - --eval_shards_path_or_url ${LAION_DATASET_PATH}/part_1/{00000..00003}.tar
+      - --max_train_samples 4
       - --max_train_steps 2
       - --resolution 256
       - --train_batch_size 1
       - --gradient_checkpointing
       - --mixed_precision bf16
     timeout_minutes: 300
-  # Diffusion-ORPO SDXL LoRA（webdataset）。上游偏好数据集转私有，shard 由 setup
-  # 合成（五件套键名与 get_dataset() rename 对应；1024 填满写死的 690 shuffle
-  # 缓冲）。--dataloader_num_workers 默认 0 会除零，必须传 1。
+  # ORPO-WDS 直接读取 Pick-a-Pic v2 的原始首分片，保留成对图像、偏好标签和提示词。
+  # --dataloader_num_workers 默认为 0，会导致除零，因此设为 1。
   - path: examples/research_projects/diffusion_orpo/train_diffusion_orpo_sdxl_lora_wds.py
     profile: diffusers-orpo-wds
     runner: linux-aarch64-a2-1
@@ -149,9 +147,9 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_path ${ORPO_WDS_SHARDS}
+      - --dataset_path ${ORPO_SHARD_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
-      - --num_train_examples 1024
+      - --num_train_examples 4
       - --max_train_steps 2
       - --resolution 512
       - --per_gpu_batch_size 1
@@ -172,7 +170,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${FLUX2_KLEIN_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/fill10
+      - --dataset_name ${FILL10_DATASET_PATH}
       - --cond_image_column conditioning_image
       - --caption_column text
       - --instance_prompt "a photo of sks dog"
@@ -194,7 +192,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SANA_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
@@ -217,7 +215,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${PIXART_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/fill10
+      - --dataset_name ${FILL10_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --train_batch_size 1
       - --mixed_precision bf16
@@ -236,7 +235,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/fill10
+      - --dataset_name ${FILL10_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 64
       - --train_batch_size 1
@@ -256,7 +256,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 64
       - --train_batch_size 1 --gradient_accumulation_steps 1 --max_train_steps 2
@@ -276,10 +277,10 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --train_data_dir ${FIXTURE_DIR}/images
+      - --train_data_dir ${CAT_TOY_EXAMPLE_PATH}
       - --learnable_property object
       - --placeholder_token <cat-toy>
-      - --initializer_token a
+      - --initializer_token toy
       - --output_dir ${CI_OUTPUT_DIR}
       - --save_steps 1 --num_vectors 2
       - --resolution 64
@@ -298,7 +299,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/kashif/pickascore
+      - --dataset_name ${PICKASCORE_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --mixed_precision fp16 --resolution 512
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -316,7 +318,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/kashif/pickascore
+      - --dataset_name ${PICKASCORE_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --mixed_precision fp16 --resolution 512
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -334,7 +337,7 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
@@ -355,7 +358,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -375,7 +379,7 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
@@ -397,7 +401,7 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/fill10
+      - --dataset_name ${FILL10_DATASET_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1
@@ -419,7 +423,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1
@@ -442,7 +447,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/fusing/instructpix2pix-1000-samples
+      - --dataset_name ${PIX2PIX_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1
@@ -468,7 +474,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --mixed_precision bf16
@@ -491,7 +498,8 @@ supported:
     overlay_args:
       - --pretrained_prior_model_name_or_path ${KANDINSKY_PRIOR_PATH}
       - --pretrained_decoder_model_name_or_path ${KANDINSKY_DECODER_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --mixed_precision fp16                                  # decoder 9.84GB fp32 + Adam 状态会 OOM，转 fp16
@@ -501,10 +509,8 @@ supported:
       - --max_train_steps 2
     timeout_minutes: 180
 
-  # SD1.5 多主体 inpainting DreamBooth。模型必须是 9 通道 inpainting 版（基础版
-  # unet 4 通道，conv_in 报通道数不匹配）。Dataset 用 load_dataset 读本地目录，
-  # 固定取 train/test split、列 image/prompt/mask，由 setup 生成两个主体数据集，
-  # --instance_data_dir 传两个路径走多主体路径。
+  # 使用 9 通道 inpainting 模型和上游 README 指定的两个主体数据集。
+  # 两者均提供 train/test 划分及 image、prompt、mask_0 至 mask_2。
   - path: examples/research_projects/multi_subject_dreambooth_inpainting/train_multi_subject_dreambooth_inpainting.py
     profile: diffusers-multi-subject-inpaint
     runner: linux-aarch64-a2-1
@@ -514,7 +520,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_INPAINT_PATH}
-      - --instance_data_dir ${MULTI_SUBJECT_INPAINT_DATASET} ${MULTI_SUBJECT_INPAINT_DATASET2}
+      - --instance_data_dir ${POTATO_DATASET_PATH} ${CAT_TOY_DATASET_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 512
       - --train_batch_size 1
@@ -532,7 +538,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${INSTRUCT_PIX2PIX_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/instruction-tuning-sd/cartoonization
+      - --dataset_name ${CARTOON_DATASET_PATH}
+      - --max_train_samples 4
       - --original_image_column original_image
       - --edited_image_column cartoonized_image
       - --edit_prompt_column edit_prompt
@@ -545,8 +552,7 @@ supported:
     timeout_minutes: 180
 
   # 上游硬编码 GLIGEN 仓库 ID，setup 准备标准 HF 缓存。
-  # GLIGEN text-box（SD1.5）。数据集是 torch.load 的 pth + 图片目录，setup
-  # 合成极简 fixture（灰底图 + 1 框 + 零向量 embedding，后者是常量条件不进梯度）。
+  # GLIGEN 直接读取仓库中的两张图及对应框、描述和 CLIP 文本向量。
   - path: examples/research_projects/gligen/train_gligen_text.py
     profile: diffusers-gligen
     runner: linux-aarch64-a2-1
@@ -555,8 +561,8 @@ supported:
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
-      - --data_path ${GLIGEN_DATA_PTH}
-      - --image_path ${GLIGEN_IMAGE_DIR}
+      - --data_path ${FIXTURE_DIR}/gligen/boxes.pth
+      - --image_path ${FIXTURE_DIR}/gligen/shapes
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 512
       - --train_batch_size 1
@@ -565,7 +571,7 @@ supported:
       - --mixed_precision no
     timeout_minutes: 180
 
-  # CogVideoX-2b LoRA。模型 ModelScope 预下；读取共享卷上的 Disney 视频。
+  # CogVideoX-2b LoRA。模型 ModelScope 预下；直接读取 Disney 原始视频及其完整提示词列表。
   # 默认 480x720/49 帧在 29.5GB 卡上 OOM，压到 256x256/9 帧（(n-1)%4==0 约束）。
   - path: examples/cogvideo/train_cogvideox_lora.py
     profile: diffusers-cogvideo
@@ -576,7 +582,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${COGVIDEOX_MODEL_PATH}   # ModelScope: AI-ModelScope/CogVideoX-2b
-      - --instance_data_root ${DIFFUSERS_DATASETS}/Wild-Heart/Disney-VideoGeneration-Dataset
+      - --instance_data_root ${DISNEY_DATASET_PATH}
       - --caption_column prompt.txt
       - --video_column videos.txt
       - --height 256 --width 256                                  # 默认 480x720 在 29.5GB 卡上 OOM
@@ -589,7 +595,7 @@ supported:
       - --output_dir ${CI_OUTPUT_DIR}
     timeout_minutes: 180
 
-  # LCM 从本地 tar 循环采样，保留 WebDataset 解码和过滤流程。
+  # SD1.5 LCM 使用 LAION 小数据集的全部 4 个原始分片，由 ResampledShards 循环采样。
   - path: examples/consistency_distillation/train_lcm_distill_sd_wds.py
     profile: diffusers-lcm
     runner: linux-aarch64-a2-1
@@ -603,9 +609,9 @@ supported:
       - --mixed_precision fp16
       - --resolution 256
       - --max_train_steps 2
-      - --max_train_samples 1
+      - --max_train_samples 4
       - --dataloader_num_workers 1
-      - --train_shards_path_or_url ${DIFFUSERS_DATASETS}/laion/conceptual-captions-12m-webdataset/00000.tar
+      - --train_shards_path_or_url ${LAION_DATASET_PATH}/part_1/{00000..00003}.tar
       - --train_batch_size 1
       - --gradient_accumulation_steps 1
     timeout_minutes: 180
@@ -625,9 +631,9 @@ supported:
       - --resolution 512
       - --lora_rank 4
       - --max_train_steps 2
-      - --max_train_samples 1
+      - --max_train_samples 4
       - --dataloader_num_workers 1
-      - --train_shards_path_or_url ${DIFFUSERS_DATASETS}/laion/conceptual-captions-12m-webdataset/00000.tar
+      - --train_shards_path_or_url ${LAION_DATASET_PATH}/part_1/{00000..00003}.tar
       - --train_batch_size 1
     timeout_minutes: 180
 
@@ -642,7 +648,8 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
       - --output_dir ${CI_OUTPUT_DIR}
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/fill10
+      - --dataset_name ${FILL10_DATASET_PATH}
+      - --max_train_samples 4
       - --resolution 512
       - --train_batch_size 1
       - --max_train_steps 2
@@ -660,7 +667,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --dataset_name ${DIFFUSERS_DATASETS}/fusing/instructpix2pix-1000-samples
+      - --dataset_name ${PIX2PIX_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -679,7 +687,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --dataset_name ${DIFFUSERS_DATASETS}/kashif/pickascore
+      - --dataset_name ${PICKASCORE_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -688,7 +697,7 @@ supported:
     timeout_minutes: 180
 
   # SD1.5 多主体 DreamBooth。两个主体：逗号分隔的 instance_data_dir/instance_prompt
-  # （fixtures 的 images + imagefolder/dog）。
+  # 分别使用 dog-example 和 cat_toy_example 的原图及不同的主体标识。
   - path: examples/research_projects/multi_subject_dreambooth/train_multi_subject_dreambooth.py
     profile: diffusers-dreambooth
     runner: linux-aarch64-a2-1
@@ -698,8 +707,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}
-      - --instance_data_dir ${FIXTURE_DIR}/images,${FIXTURE_DIR}/imagefolder/dog
-      - --instance_prompt "a photo of sks dog,a photo of sks cat"
+      - --instance_data_dir ${DOG_EXAMPLE_PATH},${CAT_TOY_EXAMPLE_PATH}
+      - --instance_prompt "a photo of sks dog,a photo of t@y cat toy"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 512
       - --train_batch_size 1
@@ -708,8 +717,8 @@ supported:
       - --mixed_precision fp16
     timeout_minutes: 180
 
-  # ReFiLL（SD1.5-inpainting LoRA）。RealFillDataset 认死
-  # <root>/{ref/*.png, target/target.png, target/mask.png}，setup 合成。
+  # RealFill 读取 README 的 flowerwoman 示例，包含 3 张参考图、目标图和掩码。
+  # 参考图权重是单通道，目标图权重来自 RGBA 掩码，混合组批无法堆叠，保持 batch_size=1。
   # 走 fp32：bf16 下 log_validation 的 vae 是 bf16 而 prompt_embeds 是 fp32，
   # prepare_mask_latents 会把输入 cast 成 fp32 喂 bf16 vae → dtype 冲突。
   - path: examples/research_projects/realfill/train_realfill.py
@@ -721,7 +730,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_INPAINT_PATH}
-      - --train_data_dir ${REALFILL_DATASET}
+      - --train_data_dir ${REALFILL_DATASET_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
       - --train_batch_size 1
       - --gradient_checkpointing
@@ -741,7 +750,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}    # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --dataset_name ${DIFFUSERS_DATASETS}/linoyts/3d_icon
+      - --dataset_name ${ICON_DATASET_PATH}
       - --instance_prompt "3d icon in the style of TOK"
       - --output_dir ../output
       - --caption_column prompt
@@ -757,7 +766,7 @@ supported:
       - --max_train_steps 2
     timeout_minutes: 150
 
-  # DreamBooth inpainting（SD1.5-inpainting）。数据集用 fixtures/DOG.jpg。
+  # DreamBooth inpainting（SD1.5-inpainting）。读取 dog-example 原图，由训练脚本生成掩码。
   - path: examples/research_projects/dreambooth_inpaint/train_dreambooth_inpaint.py
     profile: diffusers-research-plain
     runner: linux-aarch64-a2-1
@@ -767,7 +776,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_INPAINT_PATH}
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
@@ -776,7 +785,7 @@ supported:
       - --mixed_precision fp16
     timeout_minutes: 150
 
-  # SD1.5 dreambooth（全量）。数据 DOG fixture。
+  # SD1.5 dreambooth（全量）。使用上游 dog-example。
   - path: examples/dreambooth/train_dreambooth.py
     profile: diffusers-dreambooth
     runner: linux-aarch64-a2-1
@@ -786,7 +795,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # 本地路径：结尾 from_pretrained(repo id) 会调 model_info，hf-mirror 抖动会超时
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
       - --instance_prompt "a photo of sks dog"
       - --resolution 512
@@ -806,7 +815,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # 本地路径，理由同上
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
       - --instance_prompt "a photo of sks dog"
       - --resolution 512
@@ -816,7 +825,7 @@ supported:
       - --mixed_precision fp16
     timeout_minutes: 150
 
-  # scheduled_huber：SD1.5 本地图文 t2i / DOG dreambooth 四条（--loss_type huber）。
+  # scheduled_huber：SD1.5 本地图文 t2i / dog-example DreamBooth 四条（--loss_type huber）。
   - path: examples/research_projects/scheduled_huber_loss_training/text_to_image/train_text_to_image.py
     profile: diffusers-research
     runner: linux-aarch64-a2-1
@@ -826,7 +835,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -844,7 +854,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --dataset_name ${DIFFUSERS_DATASETS}/lambdalabs/naruto-blip-captions
+      - --dataset_name ${NARUTO_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
       - --train_batch_size 1 --gradient_accumulation_steps 1 --gradient_checkpointing
@@ -862,7 +873,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
@@ -881,7 +892,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}   # ModelScope: AI-ModelScope/stable-diffusion-v1-5
-      - --instance_data_dir ${FIXTURE_DIR}/images
+      - --instance_data_dir ${DOG_EXAMPLE_PATH}
       - --instance_prompt "a photo of sks dog"
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 256
@@ -901,7 +912,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 64
       - --train_batch_size 1 --gradient_accumulation_steps 1 --max_train_steps 2
@@ -918,7 +930,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 64
       - --train_batch_size 1 --gradient_accumulation_steps 1 --max_train_steps 2
@@ -936,18 +949,18 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD15_MODEL_PATH}
-      - --train_data_dir ${FIXTURE_DIR}/images
+      - --train_data_dir ${CAT_TOY_EXAMPLE_PATH}
       - --learnable_property object
       - --placeholder_token <cat-toy>
-      - --initializer_token a
+      - --initializer_token toy
       - --output_dir ${CI_OUTPUT_DIR}
       - --save_steps 1 --num_vectors 2
       - --resolution 64
       - --train_batch_size 1 --gradient_accumulation_steps 1 --max_train_steps 2
       - --mixed_precision fp16
     timeout_minutes: 150
-  # 一致性训练（本地分类样本，从零）。小步数必须配 --constant_discretization_steps；
-  # --class_conditional 用本地分类样本的 label 列走类条件分支。
+  # 一致性训练（CIFAR-10，从零）。小步数必须配 --constant_discretization_steps；
+  # --class_conditional 用 CIFAR-10 的 label 列走类条件分支。
   - path: examples/research_projects/consistency_training/train_cm_ct_unconditional.py
     profile: diffusers-research-plain
     runner: linux-aarch64-a2-1
@@ -956,7 +969,7 @@ supported:
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
-      - --dataset_name ${DIFFUSERS_DATASETS}/uoft-cs/cifar10
+      - --dataset_name ${CIFAR10_DATASET_PATH}
       - --dataset_image_column_name img
       - --constant_discretization_steps
       - --output_dir ${CI_OUTPUT_DIR}
@@ -978,7 +991,8 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --timm_model_backend vgg19
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
+      - --max_train_samples 4
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 128
       - --train_batch_size 1
@@ -987,8 +1001,8 @@ supported:
       - --mixed_precision bf16
     timeout_minutes: 120
 
-  # AutoencoderRAE：冻结 encoder 只训 decoder。数据是 ImageFolder 风格
-  # （<root>/<class>/*.jpg），用 fixtures/imagefolder。--train_batch_size 默认 8
+  # AutoencoderRAE：冻结 encoder 只训 decoder。ImageFolder 将 GLIGEN 的 shapes 子目录
+  # 视为一个类别，读取两张 PNG。--train_batch_size 默认 8
   # 且 drop_last=True，图少会静默 0 步，压到 1。encoder 用预训练 DINOv2-B
   # （README 的 from-scratch 配方），--use_encoder_loss 走 encoder 特征一致性 loss。
   - path: examples/research_projects/autoencoder_rae/train_autoencoder_rae.py
@@ -999,7 +1013,7 @@ supported:
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
-      - --train_data_dir ${FIXTURE_DIR}/imagefolder
+      - --train_data_dir ${FIXTURE_DIR}/gligen
       - --encoder_name_or_path ${DINOV2_MODEL_PATH}
       - --use_encoder_loss
       - --encoder_loss_weight 0.1
@@ -1008,6 +1022,7 @@ supported:
       - --max_train_steps 2
     timeout_minutes: 120
 
+  # SDXL 要求 width、height 均至少为 700，使用 CC12M 原始首分片。
   # LCM LoRA 蒸馏（SDXL teacher + fp16-fix VAE，webdataset）。bf16：fp16 反向
   # aclnn 算子失败。全量 SDXL 版三张 unet 驻留 OOM，故用 LoRA 版。
   - path: examples/consistency_distillation/train_lcm_distill_lora_sdxl_wds.py
@@ -1025,9 +1040,9 @@ supported:
       - --resolution 256
       - --lora_rank 4
       - --max_train_steps 2
-      - --max_train_samples 1
+      - --max_train_samples 4
       - --dataloader_num_workers 1
-      - --train_shards_path_or_url ${DIFFUSERS_DATASETS}/laion/conceptual-captions-12m-webdataset/00000.tar
+      - --train_shards_path_or_url ${CC12M_SHARD_PATH}
       - --train_batch_size 1
     timeout_minutes: 120
   # SDXL 高级 DreamBooth LoRA（3D icon example）
@@ -1042,7 +1057,7 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SDXL_MODEL_PATH}
       - --variant fp16
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_text_data
+      - --dataset_name ${IMAGE_TEXT_DATASET_PATH}
       - --instance_prompt "a 3d icon in the style of TOK"
       - --output_dir ../output
       - --caption_column text
@@ -1065,7 +1080,7 @@ supported:
     a3_runner: linux-aarch64-a3-800i-ascend-docs-fed-2
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
-      - --dataset_name ${DIFFUSERS_DATASETS}/hf-internal-testing/dummy_image_class_data
+      - --dataset_name ${IMAGE_CLASS_DATASET_PATH}
       - --model_config_name_or_path ${DDPM_CONFIG_PATH}
       - --output_dir ${CI_OUTPUT_DIR}
       - --resolution 64
@@ -1076,7 +1091,7 @@ supported:
       - --mixed_precision fp16
     timeout_minutes: 90
 
-  # VAE roundtrip（纯推理；输入图用 fixtures/DOG.jpg）
+  # VAE roundtrip（纯推理，复用 GLIGEN 的 512 × 512 图片）
   - path: examples/research_projects/vae/vae_roundtrip.py
     profile: diffusers-research-plain
     runner: linux-aarch64-a2-1
@@ -1086,11 +1101,11 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${SD_VAE_PATH}
-      - --input_image ${FIXTURE_DIR}/images/DOG.jpg
+      - --input_image ${FIXTURE_DIR}/gligen/shapes/pair.png
     timeout_minutes: 60
 
 
-  # LLaDA2 使用本地 text 列，保留 tokenize 和 collator 流程。
+  # LLaDA2 直接加载 WikiText 的 wikitext-2-raw-v1 目录，包含全部三个划分。
   - path: examples/discrete_diffusion/train_llada2.py
     profile: diffusers-llada2
     runner: linux-aarch64-a2-1
@@ -1100,7 +1115,7 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --model_name_or_path ${QWEN_MODEL_PATH}
-      - --dataset_name ${DIFFUSERS_DATASETS}/Salesforce/wikitext
+      - --dataset_name ${WIKITEXT_DATASET_PATH}
       - --dataset_config_name default
       - --output_dir ${CI_OUTPUT_DIR}
       - --max_train_steps 2
@@ -1108,7 +1123,7 @@ supported:
     timeout_minutes: 60
 
   # aMUSED-256 LoRA 微调（README 的 Full finetuning + lora，--use_lora）。
-  # 数据用本地 DOG fixture（上游 nouns 数据集在 CI 拉取阶段反复崩）。
+  # setup 预下载 m1guelpf/nouns，训练从本地快照读取图片和对应描述。
   # --report_to 只能 wandb（tensorboard 收不了它的 list 型参数），
   # 全局 WANDB_MODE=disabled 已让它离线。
   - path: examples/amused/train_amused.py
@@ -1120,7 +1135,9 @@ supported:
     a3_image: swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-a3-ubuntu22.04-py3.12
     overlay_args:
       - --pretrained_model_name_or_path ${AMUSED_MODEL_PATH}     # hf-mirror（ModelScope 无）
-      - --instance_data_dir ${FIXTURE_DIR}/images                    # 本地 fixture（fixtures/DOG.jpg），prompt 取文件名
+      - --instance_data_dataset ${NOUNS_DATASET_PATH}
+      - --image_key image
+      - --prompt_key text
       - --resolution 256
       - --mixed_precision fp16
       - --train_batch_size 1

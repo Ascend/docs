@@ -4,19 +4,22 @@ import json
 import os
 import re
 import sys
-import tempfile
+import time
 import zipfile
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 
 from filelock import FileLock
+from huggingface_hub import constants
+from modelscope.utils.file_utils import get_model_cache_root
 
 import dataset_cache
 
-HF = Path(os.environ.get("HF_HUB_CACHE", Path(os.environ["HF_HOME"]) / "hub")).resolve()
-MS = Path(os.environ["MODELSCOPE_CACHE"]).resolve()
-MS_MODELS = (MS if MS.name == "hub" else MS / "hub") / "models"
+# Resolve the same roots as the SDKs, including runner-provided overrides.
+HF = Path(constants.HF_HUB_CACHE).expanduser().resolve()
+MS_MODELS = Path(get_model_cache_root()).resolve()
 
 # HF id, optional ModelScope mirror. Keep the original HF id for fallback.
 MODELS = {
@@ -72,10 +75,10 @@ def read(path):
     return path.read_text(encoding="utf-8-sig")
 
 
-class CorruptWeights(ValueError):
+class DamagedFiles(ValueError):
     def __init__(self, files):
         self.files = files
-        super().__init__(f"corrupt weights: {files}")
+        super().__init__(f"missing or invalid model files: {files}")
 
 
 def check_weights(files):
@@ -100,20 +103,17 @@ def check_weights(files):
             print(f"Invalid weight {path}: {exc}", flush=True)
             bad.append(path)
     if bad:
-        raise CorruptWeights(bad)
+        raise DamagedFiles(bad)
 
 
 def weight_files(folder, fp16):
-    json.loads(read(folder / "config.json"))
     variant = ".fp16" if fp16 else ""
     for stem in ("diffusion_pytorch_model", "model", "pytorch_model"):
         for ext in ("safetensors", "bin"):
             name = f"{stem}{variant}.{ext}"
             index = folder / (name + ".index.json")
             if index.exists():
-                names = set(json.loads(read(index))["weight_map"].values())
-                if any(Path(x).name != x or not x.endswith("." + ext) for x in names):
-                    raise ValueError(f"invalid shard path: {index}")
+                names = set(config(index)["weight_map"].values())
                 files = {folder / x for x in names}
             elif (folder / name).is_file():
                 files = {folder / name}
@@ -146,83 +146,169 @@ def fp16_components(example, key, args):
     return SDXL_MIXED | {"text_encoder", "text_encoder_2"}
 
 
+def required_components(key):
+    if key in COMPONENTS:
+        return set(COMPONENTS[key])
+    if key in SINGLE or key in ("DDPM_CONFIG_PATH", "VGG19"):
+        return set()
+    required = {"scheduler", "tokenizer", "text_encoder"}
+    required.add("vqvae" if key == "AMUSED_MODEL_PATH" else "vae")
+    if key == "SDXL_MODEL_PATH":
+        required.update(("text_encoder_2", "tokenizer_2", "unet"))
+    elif key in ("SD15_MODEL_PATH", "SD15_INPAINT_PATH", "INSTRUCT_PIX2PIX_MODEL_PATH"):
+        required.add("unet")
+    else:
+        required.add("transformer")
+    return required
+
+
+def pipeline_components(index):
+    return {
+        name
+        for name, spec in index.items()
+        if not name.startswith("_") and isinstance(spec, list) and any(spec)
+    }
+
+
+def config(path, key=None):
+    """Validate cached and newly downloaded configuration files identically."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"missing config: {path}") from exc
+    if not isinstance(data, dict) or (
+        not data and path.name.endswith(("config.json", "tokenizer.json", "vocab.json"))
+    ):
+        raise ValueError(f"invalid configuration: {path}")
+    if path.name == "model_index.json":
+        components = pipeline_components(data)
+        if not required_components(key) <= components or any(
+            not re.fullmatch(r"[A-Za-z0-9_-]+", name)
+            or len(data[name]) != 2
+            or not all(isinstance(v, str) and v for v in data[name])
+            for name in components
+        ):
+            raise ValueError(f"invalid pipeline components: {path}")
+    elif ".safetensors.index." in path.name or ".bin.index." in path.name:
+        weights = data.get("weight_map")
+        if (
+            not isinstance(weights, dict)
+            or not weights
+            or any(
+                not isinstance(name, str)
+                or Path(name).name != name
+                or not name.endswith(
+                    ".safetensors" if ".safetensors." in path.name else ".bin"
+                )
+                for name in weights.values()
+            )
+        ):
+            raise ValueError(f"invalid weight map: {path}")
+    return data
+
+
+def component_config(name):
+    if name.startswith("tokenizer"):
+        return "tokenizer_config.json"
+    if name == "scheduler":
+        return "scheduler_config.json"
+    if name in ("feature_extractor", "image_processor"):
+        return "preprocessor_config.json"
+    return "config.json"
+
+
+def validate_configs(root, key):
+    # Collect all repairable files in one pass so multiple bad components
+    # do not consume the three attempts one file at a time.
+    components = required_components(key)
+    bad = []
+
+    def inspect(path):
+        try:
+            return config(path, key)
+        except ValueError as exc:
+            print(f"Invalid config {path}: {exc}", flush=True)
+            bad.append(path)
+            return {}
+
+    index = root / "model_index.json"
+    if components and key != "GLIGEN":
+        components.update(pipeline_components(inspect(index)))
+    paths = set()
+    if key in SINGLE or key == "DDPM_CONFIG_PATH":
+        paths.add(root / "config.json")
+    if key == "QWEN_MODEL_PATH":
+        paths.update((root / "tokenizer.json", root / "tokenizer_config.json"))
+    for name in components:
+        folder = root / name
+        paths.add(folder / component_config(name))
+
+        if name.startswith("tokenizer") and key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
+            paths.add(folder / "vocab.json")
+    for folder in [root, *(root / name for name in components)]:
+        for path in folder.glob("*.json"):
+            if (
+                path.name.endswith("config.json")
+                or path.name
+                in (
+                    "tokenizer.json",
+                    "vocab.json",
+                    "special_tokens_map.json",
+                    "added_tokens.json",
+                    "configuration.json",
+                    "chat_template.json",
+                )
+                or ".index." in path.name
+            ):
+                paths.add(path)
+        # An interrupted snapshot may have the shards but no index.
+        for path in folder.glob("*-00001-of-*"):
+            match = re.fullmatch(
+                r"(model|diffusion_pytorch_model|pytorch_model)-00001-of-\d+\.(safetensors|bin)",
+                path.name,
+            )
+            if match:
+                stem, ext = match.groups()
+                if not (folder / f"{stem}.{ext}").is_file():
+                    paths.add(folder / f"{stem}.{ext}.index.json")
+    for path in sorted(paths):
+        inspect(path)
+    if bad:
+        raise DamagedFiles(bad)
+    return components
+
+
 def validate(root, key, fp16):
     validate_hub_ref(root, key)
+    components = validate_configs(root, key)
     if key == "VGG19":
         # timm reads the architecture from its registry and the weights from HF.
         check_weights([root / "model.safetensors"])
         return
     if key == "DDPM_CONFIG_PATH":
-        json.loads(read(root / "config.json"))
-    elif key in SINGLE:
+        return
+    if key in SINGLE:
         check_weights(weight_files(root, False))
-        if key == "QWEN_MODEL_PATH":
-            json.loads(read(root / "tokenizer.json"))
-    else:
-        if key == "KANDINSKY_DECODER_PATH":
-            # Diffusers discovers the connected prior through the model card.
-            if MODELS["KANDINSKY_PRIOR_PATH"][0] not in read(root / "README.md"):
-                raise ValueError(
-                    "decoder model card does not reference the cached prior"
-                )
-        if key in COMPONENTS:
-            required = COMPONENTS[key]
-        else:
-            required = {"scheduler", "tokenizer", "text_encoder"}
-            required.add("vqvae" if key == "AMUSED_MODEL_PATH" else "vae")
-            if key == "SDXL_MODEL_PATH":
-                required.update(("text_encoder_2", "tokenizer_2", "unet"))
-            if key in (
-                "SD15_MODEL_PATH",
-                "SD15_INPAINT_PATH",
-                "INSTRUCT_PIX2PIX_MODEL_PATH",
+        return
+    if key == "KANDINSKY_DECODER_PATH":
+        if MODELS["KANDINSKY_PRIOR_PATH"][0] not in read(root / "README.md"):
+            raise ValueError("decoder model card does not reference the cached prior")
+    files = set()
+    for name in components:
+        folder = root / name
+        if name.startswith("tokenizer"):
+            if key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
+                read(folder / "merges.txt")
+            elif not any(
+                p.is_file() and p.stat().st_size
+                for p in folder.glob("*")
+                if p.name
+                in ("vocab.json", "tokenizer.json", "spiece.model", "tokenizer.model")
             ):
-                required.add("unet")
-            if "unet" not in required:
-                required.add("transformer")
-        # GLIGEN loads components directly and does not require a pipeline index.
-        if key == "GLIGEN":
-            components = required
-        else:
-            index = json.loads(read(root / "model_index.json"))
-            components = {
-                name
-                for name, spec in index.items()
-                if not name.startswith("_") and isinstance(spec, list) and any(spec)
-            }
-            missing = set(required) - components
-            if missing:
-                raise ValueError(f"missing pipeline components: {sorted(missing)}")
-        files = set()
-        for name in components:
-            if Path(name).name != name or name == "..":
-                raise ValueError(f"invalid component: {name}")
-            folder = root / name
-            if name.startswith("tokenizer"):
-                json.loads(read(folder / "tokenizer_config.json"))
-                if key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
-                    json.loads(read(folder / "vocab.json"))
-                    read(folder / "merges.txt")
-                    continue
-                if not any(
-                    p.is_file() and p.stat().st_size
-                    for p in folder.glob("*")
-                    if p.name
-                    in (
-                        "vocab.json",
-                        "tokenizer.json",
-                        "spiece.model",
-                        "tokenizer.model",
-                    )
-                ):
-                    raise ValueError(f"missing vocabulary: {folder}")
-            elif name == "scheduler":
-                json.loads(read(folder / "scheduler_config.json"))
-            elif name in ("feature_extractor", "image_processor"):
-                json.loads(read(folder / "preprocessor_config.json"))
-            else:
-                files.update(weight_files(folder, name in fp16))
-        check_weights(files)
+                raise ValueError(f"missing vocabulary: {folder}")
+        elif component_config(name) == "config.json":
+            files.update(weight_files(folder, name in fp16))
+    check_weights(files)
 
 
 def candidates(base, prefix, repo):
@@ -241,17 +327,27 @@ def candidates(base, prefix, repo):
         )
 
 
-def ms_dirs(mirror):
-    for base in dict.fromkeys((MS_MODELS, MS / "models", MS)):
-        for name in dict.fromkeys((mirror, mirror.replace(".", "___"))):
-            yield base / name
+def ms_model_dir(mirror):
+    from modelscope.hub.utils.utils import get_model_masked_directory
+
+    return Path(get_model_masked_directory(str(MS_MODELS / mirror), mirror))
 
 
 def cached(repo, mirror):
     if mirror:
-        yield from ms_dirs(mirror)
-        for base in dict.fromkeys((MS_MODELS, MS / "models", MS)):
-            yield from candidates(base, "", mirror)
+        standard = ms_model_dir(mirror)
+        yield standard
+        # Reuse complete legacy snapshots read-only. Never fill or repair them in place.
+        base = MS_MODELS.parent
+        roots = [MS_MODELS, base]
+        if base.name == "hub":
+            roots.extend([base.parent / "models", base.parent])
+        for old in roots:
+            for name in dict.fromkeys((mirror, mirror.replace(".", "___"))):
+                path = old / name
+                if path != standard and not path.is_symlink():
+                    yield path
+            yield from candidates(old, "", mirror)
     yield from candidates(HF, "models--", repo)
 
 
@@ -318,9 +414,9 @@ def find_local(key, fp16, repo, mirror):
             try:
                 validate(root, key, fp16)
                 return root, []
-            except CorruptWeights as exc:
+            except DamagedFiles as exc:
                 print(f"Invalid cache {root}: {exc}", flush=True)
-                if (mirror and root in ms_dirs(mirror)) or (
+                if (mirror and root == ms_model_dir(mirror)) or (
                     root.parent == snapshots
                     and re.fullmatch(r"[0-9a-f]{40}", root.name)
                 ):
@@ -330,30 +426,88 @@ def find_local(key, fp16, repo, mirror):
     return damaged
 
 
-def missing_encoders(mirror):
-    # Older runners also have a flat ModelScope cache. Complete that snapshot
-    # in place rather than downloading another copy of its fp16 UNet and VAE.
-    for root in ms_dirs(mirror):
-        if not root.is_dir():
-            continue
+HF_ORIGIN = "https://huggingface.co"
+HF_MIRROR = "https://hf-mirror.com"
+_endpoint = None
+
+
+def transient(exc):
+    from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
+
+    # Hub wraps HTTP errors in LocalEntryNotFoundError. Inspect the cause,
+    # not the "not found" message or a local file/permission error.
+    while exc is not None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is not None:
+            return status in (408, 429) or 500 <= status < 600
+        if isinstance(
+            exc, (ConnectionError, TimeoutError, RequestsConnectionError, Timeout)
+        ) or type(exc).__name__ in (
+            "ConnectError",
+            "ConnectTimeout",
+            "ReadTimeout",
+            "ReadTimeoutError",
+            "ReadError",
+            "RemoteProtocolError",
+            "ProtocolError",
+            "ProxyError",
+            "ChunkedEncodingError",
+        ):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def hub_download(fn, repo, *args, last_try=None, **kwargs):
+    """Select a source on the first cache miss, before any transfer."""
+    global _endpoint
+    import requests
+
+    dataset = kwargs.get("repo_type") == "dataset"
+    if constants.HF_HUB_OFFLINE:
+        raise RuntimeError(f"Cannot download {repo} with HF_HUB_OFFLINE enabled")
+    if _endpoint is None:
+        _endpoint = HF_ORIGIN
+        kind = "datasets" if dataset else "models"
         try:
-            for component in SDXL_MIXED:
-                check_weights(weight_files(root / component, True))
-            missing = []
-            for name in ("text_encoder", "text_encoder_2"):
-                folder = root / name
-                json.loads(read(folder / "config.json"))
-                if (
-                    not (folder / "model.safetensors").exists()
-                    and not (folder / "pytorch_model.bin").exists()
-                ):
-                    missing.append(f"{name}/model.safetensors")
-            if missing:
-                return root, missing
+            with requests.get(
+                f"{HF_ORIGIN}/api/{kind}/{repo}", timeout=8, stream=True
+            ) as probe:
+                probe.raise_for_status()
+        except requests.RequestException as exc:
+            if transient(exc):
+                print(
+                    f"HF probe failed ({type(exc).__name__}), using {HF_MIRROR}",
+                    flush=True,
+                )
+                _endpoint = HF_MIRROR
+
+    # resolve() already retries models under the model lock. Never nest two
+    # three-attempt loops. Dataset downloads share the same endpoint choice.
+    attempts = 3 if dataset else 1
+    for attempt in range(1, attempts + 1):
+        if last_try and attempt == attempts:
+            return last_try()
+        endpoint = _endpoint
+        if endpoint == HF_MIRROR:
+            # The SDK reads the Xet flag at import time. Never send a Hub token to the mirror.
+            constants.HF_HUB_DISABLE_XET = True
+            kwargs["token"] = False
+        print(f"Downloading {repo} via {endpoint}", flush=True)
+        try:
+            return fn(repo, *args, endpoint=endpoint, **kwargs)
         except Exception as exc:
-            print(f"Cannot reuse {root}: {exc}", flush=True)
-            continue
-    return None, []
+            if not transient(exc):
+                raise
+            if endpoint == HF_ORIGIN:
+                print(
+                    f"HF transfer failed ({type(exc).__name__}), switching to {HF_MIRROR}",
+                    flush=True,
+                )
+                _endpoint = HF_MIRROR
+            if attempt == attempts:
+                raise
+            time.sleep(attempt)
 
 
 def download(key, fp16, repo, mirror):
@@ -361,16 +515,10 @@ def download(key, fp16, repo, mirror):
     if mirror:
         from modelscope import snapshot_download
 
-        root, missing = missing_encoders(mirror) if fp16 == SDXL_MIXED else (None, [])
-        if missing:
-            print(f"Completing {root}: {missing}", flush=True)
-            snapshot_download(mirror, local_dir=str(root), allow_file_pattern=missing)
-            return root
         print(f"Cache miss: {mirror}, downloading to {MS_MODELS}", flush=True)
         return Path(
             snapshot_download(
                 mirror,
-                cache_dir=str(MS_MODELS),
                 allow_file_pattern=allow,
                 ignore_file_pattern=ignore,
             )
@@ -380,60 +528,56 @@ def download(key, fp16, repo, mirror):
 
     print(f"Cache miss: {repo}, downloading to {HF}", flush=True)
     return Path(
-        snapshot_download(
-            repo, cache_dir=str(HF), allow_patterns=allow, ignore_patterns=ignore
+        hub_download(
+            snapshot_download,
+            repo,
+            allow_patterns=allow,
+            ignore_patterns=ignore,
         )
     )
 
 
-def repair(root, files, repo, mirror):
-    if root.resolve() != root or any(p.parent.resolve() != p.parent for p in files):
-        raise ValueError(
-            f"Refusing to replace weights through redirected directories: {root}"
-        )
-    names = [p.relative_to(root).as_posix() for p in files]
-    print(f"Replacing damaged weights in {root}: {names}", flush=True)
-    if mirror and root in ms_dirs(mirror):
-        from modelscope import snapshot_download
-
-        # Validate replacements before atomically retiring the damaged files.
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            snapshot_download(mirror, local_dir=tmp, allow_file_pattern=names)
-            check_weights([Path(tmp) / name for name in names])
-            for name in names:
-                (Path(tmp) / name).replace(root / name)
-        return
-
+def repair(root, files, repo, mirror, key):
     from huggingface_hub import hf_hub_download
 
+    ms = mirror and root == ms_model_dir(mirror)
     snapshots = HF / ("models--" + repo.replace("/", "--")) / "snapshots"
-    if root.parent != snapshots or not re.fullmatch(r"[0-9a-f]{40}", root.name):
+    if not ms and (
+        root.parent != snapshots or not re.fullmatch(r"[0-9a-f]{40}", root.name)
+    ):
         raise ValueError(f"Unexpected Hub snapshot: {root}")
-    # Never unlink a shared HF blob. Force the SDK to refresh this revision only.
+    if root.resolve() != root or any(p.parent.resolve() != p.parent for p in files):
+        raise ValueError(
+            f"Refusing to replace files through redirected directories: {root}"
+        )
+
     for path in files.copy():
         name = path.relative_to(root).as_posix()
-        if path.is_symlink():
-            hf_hub_download(
-                repo,
-                name,
-                revision=root.name,
-                cache_dir=str(HF),
-                force_download=True,
-            )
-        else:
-            # Seeded snapshots may contain regular files instead of blob links.
-            with tempfile.TemporaryDirectory(dir=root) as tmp:
-                fresh = Path(
-                    hf_hub_download(
-                        repo,
-                        name,
-                        revision=root.name,
-                        local_dir=tmp,
-                        force_download=True,
-                    )
+        print(f"Repairing {path} via the SDK cache", flush=True)
+        # The SDK can skip an existing entry. Retain only that entry for rollback,
+        # never move a symlink's shared blob or redirect downloads to a staging dir.
+        backup = None
+        if path.is_file() or path.is_symlink():
+            backup = path.rename(path.with_name(f".{path.name}.{uuid4().hex}.bak"))
+        try:
+            if ms:
+                from modelscope.hub.file_download import model_file_download
+
+                model_file_download(mirror, name)
+            else:
+                hub_download(
+                    hf_hub_download, repo, name, revision=root.name, force_download=True
                 )
-                check_weights([fresh])
-                fresh.replace(path)
+            if path.suffix == ".json":
+                config(path, key)
+            else:
+                check_weights([path])
+        except BaseException:
+            if backup:
+                backup.replace(path)
+            raise
+        if backup:
+            backup.unlink()
         files.remove(path)
 
 
@@ -453,12 +597,12 @@ def resolve(key, fp16=frozenset()):
             print(f"Preparing {repo} (attempt {attempt}/3)", flush=True)
             try:
                 if files:
-                    repair(root, files, repo, mirror)
+                    repair(root, files, repo, mirror, key)
                 else:
                     root = download(key, fp16, repo, mirror)
                 try:
                     validate(root, key, fp16)
-                except CorruptWeights as exc:
+                except DamagedFiles as exc:
                     files = exc.files
                     raise
                 return root
@@ -476,8 +620,15 @@ def main(example):
     (entry,) = (e for e in entries if e["path"] == example)
     args = entry["overlay_args"]
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-        if dataset_cache.prepare(args):
-            print(f"DIFFUSERS_DATASETS={dataset_cache.ROOT}", file=env)
+        for key, repo in dataset_cache.DATASETS.items():
+            if any("${" + key + "}" in arg for arg in args):
+                path = dataset_cache.resolve(
+                    key, candidates(HF, "datasets--", repo), hub_download
+                )
+                print(f"{key}={path}", flush=True)
+                print(f"{key}={path}", file=env)
+        if entry["profile"] == "diffusers-realfill":
+            print(f"REALFILL_DATASET_PATH={dataset_cache.realfill()}", file=env)
         implicit = IMPLICIT.get(entry["profile"])
         if implicit == "VGG19":
             from timm.models import get_pretrained_cfg
@@ -491,7 +642,6 @@ def main(example):
             "diffusers-kandinsky",
             "diffusers-kandinsky-prior",
         ):
-            print(f"HF_HUB_CACHE={HF}", file=env)
             print("HF_HUB_OFFLINE=1", file=env)
             print("TRANSFORMERS_OFFLINE=1", file=env)
         for key in MODELS:
