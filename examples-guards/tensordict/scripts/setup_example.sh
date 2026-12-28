@@ -1,85 +1,45 @@
 #!/usr/bin/env bash
-# Install the tested TensorDict checkout without replacing the image's NPU torch.
 set -euo pipefail
 
-if [[ "${1:-}" != "tensordict_npu" ]]; then
-  echo "unknown TensorDict examples profile: ${1:-<missing>}" >&2
+install_tensordict() {
+  local torch_cpu="torch==${1}+cpu" torch_npu="torch_npu==$1"
+  shift
+  source /usr/local/Ascend/ascend-toolkit/set_env.sh
+
+  python -m pip install "$torch_cpu" --index-url https://download.pytorch.org/whl/cpu
+  python -m pip install "$torch_npu" --index-url https://mirrors.aliyun.com/pypi/simple
+
+  # Resolve the checkout's own requirements without replacing the CPU build of torch.
+  python -m pip install -e "${TARGET_ROOT:?}" "$torch_cpu" "$@" \
+    --index-url https://repo.huaweicloud.com/repository/pypi/simple
+}
+
+# With NPU as the default device, torch 2.13's PT2 loader binds CPU storage to an NPU tensor.
+# torch_npu 2.12 imports yaml without declaring PyYAML.
+setup_export() { install_tensordict 2.12.0 pyyaml; }
+setup_functional() { install_tensordict 2.13.0; }
+setup_tensordict_keys() { install_tensordict 2.13.0; }
+setup_tensordict_shapes() { install_tensordict 2.13.0; }
+setup_tensordict_preallocation() { install_tensordict 2.13.0; }
+setup_tensordict_slicing() { install_tensordict 2.13.0; }
+setup_streamed_tensordict() { install_tensordict 2.13.0; }
+
+setup_serialization_speed() {
+  install_tensordict 2.13.0 matplotlib 'safetensors>=0.7' 'zarr>=3.1.1,<4'
+  # Keep the benchmark's temporary files on the job volume.
+  local tmpdir
+  tmpdir=$(mktemp -d "${GITHUB_WORKSPACE:?}/.example.XXXXXXXX")
+  printf 'TMPDIR=%s\nMPLBACKEND=Agg\n' "$tmpdir" >> "${GITHUB_ENV:?}"
+}
+
+profile="${1:-}"
+if [[ "$profile" == tutorials/sphinx_tuto/*.py ]]; then
+  profile="${profile#tutorials/sphinx_tuto/}"
+  profile="${profile%.py}"
+fi
+if ! declare -F "setup_$profile" >/dev/null ||
+   [[ -n "${EXAMPLE_PATH:-}" && "$EXAMPLE_PATH" != "tutorials/sphinx_tuto/$profile.py" ]]; then
+  echo "Unknown or mismatched TensorDict profile: $profile (${EXAMPLE_PATH:-})" >&2
   exit 2
 fi
-
-: "${TARGET_ROOT:?TARGET_ROOT is required}"
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-
-# Cache-service is gone; use the public Huawei Cloud PyPI mirror, which the
-# runners can reach. pypi.org is not reliably reachable from the A3 pool.
-export PIP_INDEX_URL="https://repo.huaweicloud.com/repository/pypi/simple"
-export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi"
-export UV_DEFAULT_INDEX="$PIP_INDEX_URL"
-echo "dependency indexes: pip=$PIP_INDEX_URL uv=$UV_DEFAULT_INDEX"
-
-# The CANN base image may contain no PyTorch at all (examples run #1).
-# Follow this project's quick-start setup: reuse a matching pair when present,
-# otherwise install the two pinned wheels from the Ascend index.
-if python - <<'PY'
-try:
-    import torch
-    import torch_npu
-except Exception as exc:
-    print(f"torch stack probe failed: {exc}")
-    raise SystemExit(1)
-print(f"found torch={torch.__version__} torch_npu={torch_npu.__version__}")
-raise SystemExit(
-    0 if torch.__version__.startswith("2.9.0")
-    and torch_npu.__version__.startswith("2.9.0") else 1
-)
-PY
-then
-  echo "reusing compatible torch/torch_npu stack"
-else
-  echo "installing torch==2.9.0 torch_npu==2.9.0.post2"
-  python -m pip install torch==2.9.0 torch_npu==2.9.0.post2
-fi
-
-python - <<'PY'
-import torch
-import torch_npu
-
-print(f"torch={torch.__version__} torch_npu={torch_npu.__version__}")
-if not torch.__version__.startswith("2.9.0") or not torch_npu.__version__.startswith("2.9.0"):
-    raise SystemExit("expected the CANN 9.1 image's torch/torch_npu 2.9 stack")
-if not torch.npu.is_available() or torch.npu.device_count() < 1:
-    raise SystemExit("NPU is unavailable; refusing to run tutorials on CPU")
-print(f"NPU device count: {torch.npu.device_count()}")
-PY
-
-# Match the already-validated TensorDict quick-start build path. Runtime
-# requirements are installed explicitly so the source install cannot resolve a
-# PyPI torch wheel over the image's torch_npu-compatible build.
-python -m pip install 'uv' 'cmake>=3.22'
-python -m pip install 'numpy' 'cloudpickle' 'packaging' 'importlib_metadata' 'orjson' 'pyvers>=0.2,<0.3'
-if [[ "${EXAMPLE_PATH:-}" == tutorials/sphinx_tuto/serialization_speed.py ]]; then
-  # Enable every optional format used by the unchanged upstream benchmark.
-  python -m pip install matplotlib safetensors 'zarr>=3,<4'
-fi
-# Matrix jobs of this guard can run concurrently on one runner and share
-# /root/.cache/uv; a long source build under the cache lock can outlive
-# uv's default 300 s lock wait (UV_LOCK_TIMEOUT). See torchvision's
-# setup_example.sh for the full rationale.
-export UV_LOCK_TIMEOUT=1800
-uv pip install --system --no-deps -e "$TARGET_ROOT" --config-settings editable_mode=compat
-
-python - <<'PY'
-import os
-from pathlib import Path
-import tensordict
-import torch
-import torch_npu
-
-source = Path(tensordict.__file__).resolve()
-target = Path(os.environ["TARGET_ROOT"]).resolve()
-print(f"tensordict={tensordict.__version__} source={source}")
-if not source.is_relative_to(target):
-    raise SystemExit(f"TensorDict is not loaded from the tested checkout: {source}")
-if not torch.npu.is_available():
-    raise SystemExit("NPU became unavailable after TensorDict installation")
-PY
+"setup_$profile"
