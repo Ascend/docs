@@ -428,7 +428,13 @@ def find_local(key, fp16, repo, mirror):
 
 HF_ORIGIN = "https://huggingface.co"
 HF_MIRROR = "https://hf-mirror.com"
+RETRY_DELAY_SECONDS = 60
 _endpoint = None
+
+
+def wait_for_retry(repo):
+    print(f"Retrying {repo} in {RETRY_DELAY_SECONDS}s", flush=True)
+    time.sleep(RETRY_DELAY_SECONDS)
 
 
 def transient(exc):
@@ -507,7 +513,7 @@ def hub_download(fn, repo, *args, last_try=None, **kwargs):
                 _endpoint = HF_MIRROR
             if attempt == attempts:
                 raise
-            time.sleep(attempt)
+            wait_for_retry(repo)
 
 
 def download(key, fp16, repo, mirror):
@@ -612,6 +618,7 @@ def resolve(key, fp16=frozenset()):
                     raise
                 if not files and mirror:
                     mirror = None
+                wait_for_retry(repo)
 
 
 def main(example):
