@@ -81,33 +81,30 @@ GITHUB_WORKSPACE="${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
 GITHUB_ENV="${GITHUB_ENV:?GITHUB_ENV is required}"
 
 # Versions pinned to the stack this project is verified against:
-#   CANN 9.2.0 (container image) / torch 2.15.0 / torch_npu 2.15.0.dev20261116
-#   triton-ascend 3.6.0+dev20261117 (Ascend fork of the triton 3.6 baseline)
+# Versions pinned to the stack this project is verified against:
+#   CANN 9.2.0 (container image) / torch 2.15.0 / torch_npu 2.15.0
+#   triton-ascend 3.6.0.post3 (Ascend fork of the triton 3.6 baseline)
 #
-# torch_npu and triton-ascend come from Ascend's *nightly* channel: torchtitan
-# v0.4.0 needs torch >= 2.15 (torch.distributed.pipelining's
-# analyze_pipeline_activation_liveness / PipelineStageInfo and FSDP2's
-# MixedPrecisionPolicy(param_dtype_override_fn=...)), and the latest published
-# torch_npu is 2.14.0, which pins torch==2.14.0.*.  The nightly channel is
-# the only source of a torch_npu that matches torch 2.15.
-#
-# The nightly channel rotates its builds: the triton-ascend build pinned
-# here (dev20261112) was taken down on 2026-12-18, and the install then
-# failed on every pool with "Could not find a version that satisfies the
-# requirement triton-ascend==3.6.0+dev20261112".  dev20261117 is the
-# oldest build still published (one day after the pinned torch_npu build).
+# All three are *released* versions, not nightly dev builds: the Ascend
+# nightly channel rotates its dev builds (the directory only keeps the
+# last ~14 of them), so an exact pin into it breaks as soon as the build
+# is dropped -- that is what turned this guard red on 2026-12-22
+# (`triton-ascend==3.6.0+dev20261117` -> "No solution found"; the earlier
+# pin dev20261112 had been taken down on 2026-12-18).  The released
+# channel keeps 3.6.0.post3 forever.  torch_npu 2.15.0 pins
+# torch==2.15.0.*, matching the CPU wheel above, and the upstream latest
+# release runs on that pair (verified on hdc-stable-npu-1: torchtitan
+# 0.5.0 + torch 2.15.0+cpu).
 TORCH_VERSION="2.15.0"
-TORCH_NPU_VERSION="2.15.0.dev20261116"
-TRITON_ASCEND_VERSION="3.6.0+dev20261117"
+TORCH_NPU_VERSION="2.15.0"
+TRITON_ASCEND_VERSION="3.6.0.post3"
 MODELSCOPE_VERSION="1.40.2"
 
 # aliyun hosts the aarch64 torch CPU wheels under pytorch-wheels/cpu.
 TORCH_WHEEL_INDEX="https://mirrors.aliyun.com/pytorch-wheels/cpu"
-# Ascend's nightly channel.  Both directories are flat wheel listings (not
-# PEP 503 indexes), so they are used as find-links, not as index urls.
-ASCEND_NIGHTLY_ROOT="https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
-TORCH_NPU_INDEX="${ASCEND_NIGHTLY_ROOT}/torch-npu/"
-TRITON_ASCEND_INDEX="${ASCEND_NIGHTLY_ROOT}/triton-ascend/"
+# Ascend's released channel (PEP 503 index): it carries torch_npu and
+# triton-ascend next to the PyPI packages.
+ASCEND_INDEX_URL="https://repo.huaweicloud.com/repository/pypi/simple"
 
 supported_profiles() {
     declare -F | awk '/^declare -f setup_/ { sub(/^declare -f setup_/,""); print }' | paste -sd' ' -
@@ -122,11 +119,11 @@ setup_torchtitan() {
 
     # torch + torch_npu (aarch64 wheels).
     python -m pip install -f "$TORCH_WHEEL_INDEX" "torch==$TORCH_VERSION"
-    # torch_npu from Ascend's nightly channel.  --no-deps: the wheel pins
+    # torch_npu from Ascend's released channel.  --no-deps: the wheel pins
     # torch==2.15.0.*, and without the pin pip would pull the PyPI (CUDA)
     # torch build on top of the CPU one installed above.  numpy (the
     # wheel's other dependency) is installed separately.
-    python -m pip install --no-deps --find-links "$TORCH_NPU_INDEX" \
+    python -m pip install --no-deps --extra-index-url "$ASCEND_INDEX_URL" \
         "torch_npu==$TORCH_NPU_VERSION"
     python -m pip install numpy
 
@@ -135,7 +132,7 @@ setup_torchtitan() {
     # dependency the Ascend backend imports at runtime (it compiles
     # npu_utils.cpp on first use).
     python -m pip install --no-deps \
-        --find-links "$TRITON_ASCEND_INDEX" \
+        --extra-index-url "$ASCEND_INDEX_URL" \
         "triton-ascend==$TRITON_ASCEND_VERSION"
     python -m pip install pybind11
 
@@ -155,14 +152,14 @@ setup_torchtitan() {
     # `uv pip install --excludes`.
     REQUIREMENTS_FILE="$GITHUB_WORKSPACE/torchtitan-requirements.txt"
     grep -v '^attn-gym' "$TARGET_ROOT/requirements.txt" > "$REQUIREMENTS_FILE"
-    python -m pip install -r "$REQUIREMENTS_FILE"
     # tokenizers 1.0 dropped Tokenizer.token_to_id, which torchtitan's
     # tokenizer component still calls (components/tokenizer.py:318), and the
     # upstream requirement only says ">= 0.15.0" -- so pip resolves to 1.0.0
     # and every recipe dies with "AttributeError: 'tokenizers.Tokenizer'
-    # object has no attribute 'token_to_id'".  0.23.3 is the newest build
-    # that still has the method.
-    python -m pip install "tokenizers<1.0"
+    # object has no attribute 'token_to_id'".  The upper bound is mandatory
+    # (the upstream requirements.txt of the latest release already caps it,
+    # the explicit requirement keeps older checkouts working too).
+    python -m pip install -r "$REQUIREMENTS_FILE" "tokenizers>=0.15.0,<1.0"
     python -m pip install --no-deps -e "$TARGET_ROOT"
 
     # Tokenizer assets for the size-tier recipes (qwen3_0_6b): those configs
@@ -171,6 +168,11 @@ setup_torchtitan() {
     # reach huggingface.co, so the files come from modelscope.  They land in
     # the CI working copy (never committed) and the modelscope cache on the
     # runner keeps them warm across jobs.
+    #
+    # Only the assets the supported entries need are fetched.  The ones the
+    # unsupported entries used (Qwen3-1.7B for the two-card size tier,
+    # deepseek-moe-16b-base for the 8-card EP tier) come back with their
+    # entries -- see examples_manifest.yaml's unsupported_configs.
     python - <<'PY'
 import os
 from modelscope import snapshot_download
@@ -182,10 +184,6 @@ TOKENIZER_FILES = [
 ]
 for repo, dest in [
     ("Qwen/Qwen3-0.6B", "Qwen3-0.6B"),
-    ("Qwen/Qwen3-1.7B", "Qwen3-1.7B"),
-    ("Qwen/Qwen3-8B", "Qwen3-8B"),
-    ("Qwen/Qwen3-14B", "Qwen3-14B"),
-    ("deepseek-ai/deepseek-moe-16b-base", "deepseek-moe-16b-base"),
 ]:
     target = os.path.join(ASSETS, dest)
     if os.path.isdir(target) and os.listdir(target):
