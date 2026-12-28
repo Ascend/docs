@@ -115,9 +115,15 @@ jobs:
 
           # Check the latest upstream release first, falling back to the default branch on HTTP 404.
           RESP_FILE=$(mktemp)
-          HTTP_CODE=$(curl -sSL --retry 3 -o "$RESP_FILE" -w '%{http_code}' \
+          HTTP_CODE=$(curl -sSL --retry 3 --max-time 30 -o "$RESP_FILE" -w '%{http_code}' \
             -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest" || true)
+            "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest") || HTTP_CODE=000
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "HTTP $HTTP_CODE, retrying anonymously"
+            ANON_CODE=$(curl -sSL --retry 3 --max-time 30 -o "$RESP_FILE" -w '%{http_code}' \
+              "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest") || ANON_CODE=000
+            if [ "$ANON_CODE" = "200" ]; then HTTP_CODE=200; fi
+          fi
           TAG=""
           if [ "$HTTP_CODE" = "200" ]; then
             TAG=$(jq -r '.tag_name // empty' "$RESP_FILE")
@@ -125,9 +131,15 @@ jobs:
           rm -f "$RESP_FILE"
           if [ "$HTTP_CODE" = "404" ]; then
             HEAD_RESP=$(mktemp)
-            HEAD_CODE=$(curl -sSL --retry 3 -o "$HEAD_RESP" -w '%{http_code}' \
+            HEAD_CODE=$(curl -sSL --retry 3 --max-time 30 -o "$HEAD_RESP" -w '%{http_code}' \
               -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/$UPSTREAM_REPO/commits/$DEFAULT_BRANCH" || true)
+              "https://api.github.com/repos/$UPSTREAM_REPO/commits/$DEFAULT_BRANCH") || HEAD_CODE=000
+            if [ "$HEAD_CODE" != "200" ]; then
+              echo "HTTP $HEAD_CODE, retrying anonymously"
+              ANON_CODE=$(curl -sSL --retry 3 --max-time 30 -o "$HEAD_RESP" -w '%{http_code}' \
+                "https://api.github.com/repos/$UPSTREAM_REPO/commits/$DEFAULT_BRANCH") || ANON_CODE=000
+              if [ "$ANON_CODE" = "200" ]; then HEAD_CODE=200; fi
+            fi
             HEAD_SHA=""
             if [ "$HEAD_CODE" = "200" ]; then
               HEAD_SHA=$(jq -r '.sha // empty' "$HEAD_RESP")
@@ -232,9 +244,15 @@ jobs:
               # ref rather than bleeding-edge main. Falls back to
               # main if the API is unreachable or no release exists.
               RESP_FILE=$(mktemp)
-              HTTP_CODE=$(curl -sSL --retry 3 -o "$RESP_FILE" -w '%{http_code}' \
+              HTTP_CODE=$(curl -sSL --retry 3 --max-time 30 -o "$RESP_FILE" -w '%{http_code}' \
                 -H "Authorization: Bearer $GH_TOKEN" \
-                "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest" || true)
+                "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest") || HTTP_CODE=000
+              if [ "$HTTP_CODE" != "200" ]; then
+                echo "HTTP $HTTP_CODE, retrying anonymously"
+                ANON_CODE=$(curl -sSL --retry 3 --max-time 30 -o "$RESP_FILE" -w '%{http_code}' \
+                  "https://api.github.com/repos/$UPSTREAM_REPO/releases/latest") || ANON_CODE=000
+                if [ "$ANON_CODE" = "200" ]; then HTTP_CODE=200; fi
+              fi
               TAG=""
               if [ "$HTTP_CODE" = "200" ]; then
                 TAG=$(jq -r '.tag_name // empty' "$RESP_FILE")
