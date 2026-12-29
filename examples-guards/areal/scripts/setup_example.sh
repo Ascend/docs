@@ -118,13 +118,7 @@ uv pip install --no-deps -e "$TARGET_ROOT" --system
 #         torch_npu 2.10.0 / triton-ascend 3.2.1, upstream matrix CANN
 #         9.0.0) while the image has torch 2.10.0 / torch_npu
 #         2.10.0.post2 / triton-ascend 3.2.2 on CANN 9.0.1;
-#       * A3: same 0.22.1rc1 from SOURCE with SOC_VERSION=ascend910_9391
-#         + catlass submodule + custom kernels (COMPILE_CUSTOM_KERNELS=1).
-#         Do NOT source ascend-toolkit/nnal set_env or touch
-#         LD_LIBRARY_PATH here: that breaks `import torch_npu` in the
-#         cmake torch probe (libruntime_common.so undefined symbol
-#         ErrorManager::ATCReportErrMessage). The image ENV already has
-#         the CANN env configured;
+#       * A3 uses the prebuilt WheelNext variant for Ascend 910_93xx.
 #   - triton-ascend stays as the image's 3.2.2 (same 3.2.x generation
 #     as this line's 3.2.1).
 # Applies to ALL profiles: fsdp-only entries (gsm8k_sft) double as
@@ -140,13 +134,13 @@ VLLM_TARGET_DEVICE=empty uv pip install --system --no-deps --no-build-isolation 
 
 SOC_NUM=$(python -c "import torch_npu; print(torch_npu.npu.get_soc_version())")
 if (( SOC_NUM >= 250 && SOC_NUM <= 255 )); then
-  # A3 (Atlas 910_93xx): build vllm-ascend 0.22.1rc1 for ascend910_9391
-  # (the PyPI wheel is A2-built and fails check_ascend_device_type here).
-  VLLM_ASCEND_SRC="$GITHUB_WORKSPACE/vllm-ascend-0.22.1rc1-src"
-  shallow_clone https://github.com/vllm-project/vllm-ascend.git v0.22.1rc1 "$VLLM_ASCEND_SRC"
-  ( cd "$VLLM_ASCEND_SRC" && git submodule update --init --recursive )
-  SOC_VERSION=ascend910_9391 COMPILE_CUSTOM_KERNELS=1 \
-    uv pip install --system --no-build-isolation --no-deps -e "$VLLM_ASCEND_SRC"
+  # Select the A3 variant explicitly and use a standard wheel filename for stock uv.
+  wheel_base="vllm_ascend-0.22.1rc1-cp311-cp311-manylinux_2_34_aarch64"
+  wheel_path="$GITHUB_WORKSPACE/$wheel_base.whl"
+  curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 \
+    "https://repo.huaweicloud.com/ascend/repos/pypi/variant/vllm-ascend/${wheel_base}-a3.whl" -o "$wheel_path"
+  echo "194b231cd43b705981fab03141eeece16c7919d0606600bf7a395770cebad18b  $wheel_path" | sha256sum -c -
+  uv pip install --system --no-index --no-deps "$wheel_path"
 else
   # A2 (Atlas 910B): PyPI 0.22.1rc1 wheel is built for ascend910b1.
   pip_aliyun --no-deps vllm-ascend==0.22.1rc1
