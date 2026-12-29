@@ -40,8 +40,6 @@ if [[ "$profile_known" != 1 ]]; then
   exit 1
 fi
 
-CLUSTER_PIP_HOST=cache-service.nginx-pypi-cache.svc.cluster.local
-export CLUSTER_PIP_INDEX="http://${CLUSTER_PIP_HOST}/pypi/simple"
 ASCEND_PIP_INDEX=https://repo.huaweicloud.com/ascend/repos/pypi
 ALIYUN_PIP_INDEX=https://mirrors.aliyun.com/pypi/simple/
 
@@ -50,24 +48,9 @@ pip_ascend() {
 }
 
 select_pip_index() {
-  # Runners live in mainland China: prefer the cluster pip cache, fall
-  # back to the Aliyun mirror. The ascend index stays available via
-  # PIP_EXTRA_INDEX_URL (set by the engine) for torch_npu wheels.
-  if python -c "
-import os
-import urllib.error
-import urllib.request
-try:
-    urllib.request.urlopen(os.environ['CLUSTER_PIP_INDEX'], timeout=3)
-except urllib.error.HTTPError:
-    pass
-" 2>/dev/null; then
-    export PIP_INDEX_URL="$CLUSTER_PIP_INDEX"
-    export PIP_TRUSTED_HOST="$CLUSTER_PIP_HOST"
-  else
-    export PIP_INDEX_URL="$ALIYUN_PIP_INDEX"
-    unset PIP_TRUSTED_HOST
-  fi
+  # The in-cluster pip cache was decommissioned; use the public mirror.
+  export PIP_INDEX_URL="${FALLBACK_PIP_INDEX:-${ALIYUN_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple}}"
+  unset PIP_TRUSTED_HOST
   echo "pip index: $PIP_INDEX_URL"
 }
 
@@ -141,9 +124,6 @@ declare -A PROFILE_PIP=(
   # deepspeed; the rest mirrors its vendored-webdataset requirements.
   [diffusers-controlnet-wds]="webdataset==0.2.86 braceexpand opencv-python-headless deepspeed>=0.18.2"
   [diffusers-orpo-wds]="webdataset braceexpand"
-  # hf_transfer: parallel hub downloads for the pre-downloaded models.
-  [diffusers-pixart]="hf_transfer"
-  [diffusers-flux2-klein]="hf_transfer"
 )
 
 # ---------------------------------------------------------------
@@ -152,12 +132,6 @@ run_profile() {
   install_example_stack
   if [[ -n "${PROFILE_PIP[$PROFILE]:-}" ]]; then
     python -m pip install ${PROFILE_PIP[$PROFILE]}
-  fi
-  # hf_transfer (pulled in via PROFILE_PIP above): parallel hub downloads for
-  # both the setup-time cache fills and the run step.
-  if [[ "${PROFILE_PIP[$PROFILE]:-}" == *hf_transfer* ]] && python -c "import hf_transfer" >/dev/null 2>&1; then
-    export HF_XET_HIGH_PERFORMANCE=1
-    echo "HF_XET_HIGH_PERFORMANCE=1" >> "$GITHUB_ENV"
   fi
   python "$HERE/hub_cache.py" "$EXAMPLE_PATH"
 }
@@ -174,7 +148,6 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 # Only setup may fill missing datasets. The run step must use local paths.
 export HF_DATASETS_OFFLINE=0
-echo "HF_DATASETS_OFFLINE=1" >> "$GITHUB_ENV"
 
 select_pip_index
 python -m pip install -U pip setuptools wheel

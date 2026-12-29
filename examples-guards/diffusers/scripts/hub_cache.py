@@ -4,73 +4,175 @@ import json
 import os
 import re
 import sys
+import tarfile
 import time
 import zipfile
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+import requests
 import yaml
-
 from filelock import FileLock
-from huggingface_hub import constants
-from modelscope.utils.file_utils import get_model_cache_root
+from huggingface_hub import HfApi, constants
+from huggingface_hub.file_download import repo_folder_name
+from huggingface_hub.utils import filter_repo_objects
+from modelscope.utils.file_utils import get_dataset_cache_dir, get_model_cache_root
+from safetensors import SafetensorError, safe_open
 
-import dataset_cache
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
 
 # Resolve the same roots as the SDKs, including runner-provided overrides.
 HF = Path(constants.HF_HUB_CACHE).expanduser().resolve()
 MS_MODELS = Path(get_model_cache_root()).resolve()
 
-# HF id, optional ModelScope mirror. Keep the original HF id for fallback.
 MODELS = {
-    "KANDINSKY_PRIOR_PATH": ("kandinsky-community/kandinsky-2-2-prior", None),
-    "KANDINSKY_DECODER_PATH": ("kandinsky-community/kandinsky-2-2-decoder", None),
-    "GLIGEN": ("masterful/gligen-1-4-generation-text-box", None),
-    "VGG19": ("timm/vgg19.tv_in1k", None),
-    "SD15_MODEL_PATH": (
-        "stable-diffusion-v1-5/stable-diffusion-v1-5",
-        "AI-ModelScope/stable-diffusion-v1-5",
-    ),
-    "SD15_INPAINT_PATH": (
-        "stable-diffusion-v1-5/stable-diffusion-inpainting",
-        "AI-ModelScope/stable-diffusion-inpainting",
-    ),
-    "SDXL_MODEL_PATH": (
-        "stabilityai/stable-diffusion-xl-base-1.0",
-        "AI-ModelScope/stable-diffusion-xl-base-1.0",
-    ),
-    "COGVIDEOX_MODEL_PATH": ("THUDM/CogVideoX-2b", "AI-ModelScope/CogVideoX-2b"),
-    "COGVIDEOX_I2V_MODEL_PATH": ("THUDM/CogVideoX-5b-I2V", None),
-    "PIXART_MODEL_PATH": ("PixArt-alpha/PixArt-XL-2-512x512", None),
-    "FLUX2_KLEIN_MODEL_PATH": ("black-forest-labs/FLUX.2-klein-4B", None),
-    "SANA_MODEL_PATH": ("Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers", None),
-    "INSTRUCT_PIX2PIX_MODEL_PATH": ("timbrooks/instruct-pix2pix", None),
-    "AMUSED_MODEL_PATH": ("amused/amused-256", None),
-    "DINOV2_MODEL_PATH": ("facebook/dinov2-with-registers-base", None),
-    "SDXL_VAE_PATH": ("madebyollin/sdxl-vae-fp16-fix", None),
-    "SD_VAE_PATH": ("stabilityai/sd-vae-ft-mse", None),
-    "QWEN_MODEL_PATH": ("Qwen/Qwen2.5-0.5B", None),
-    "DDPM_CONFIG_PATH": ("diffusers/ddpm_dummy", None),
+    "KANDINSKY_PRIOR_PATH": "kandinsky-community/kandinsky-2-2-prior",
+    "KANDINSKY_DECODER_PATH": "kandinsky-community/kandinsky-2-2-decoder",
+    "GLIGEN": "masterful/gligen-1-4-generation-text-box",
+    "VGG19": "timm/vgg19.tv_in1k",
+    "SD15_MODEL_PATH": "stable-diffusion-v1-5/stable-diffusion-v1-5",
+    "SD15_INPAINT_PATH": "stable-diffusion-v1-5/stable-diffusion-inpainting",
+    "SDXL_MODEL_PATH": "stabilityai/stable-diffusion-xl-base-1.0",
+    "COGVIDEOX_MODEL_PATH": "THUDM/CogVideoX-2b",
+    "COGVIDEOX_I2V_MODEL_PATH": "THUDM/CogVideoX-5b-I2V",
+    "PIXART_MODEL_PATH": "PixArt-alpha/PixArt-XL-2-512x512",
+    "FLUX2_KLEIN_MODEL_PATH": "black-forest-labs/FLUX.2-klein-4B",
+    "SANA_MODEL_PATH": "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers",
+    "INSTRUCT_PIX2PIX_MODEL_PATH": "timbrooks/instruct-pix2pix",
+    "AMUSED_MODEL_PATH": "amused/amused-256",
+    "DINOV2_MODEL_PATH": "facebook/dinov2-with-registers-base",
+    "SDXL_VAE_PATH": "madebyollin/sdxl-vae-fp16-fix",
+    "SD_VAE_PATH": "stabilityai/sd-vae-ft-mse",
+    "QWEN_MODEL_PATH": "Qwen/Qwen2.5-0.5B",
+    "DDPM_CONFIG_PATH": "diffusers/ddpm_dummy",
+}
+MS_MIRRORS = {
+    "SD15_MODEL_PATH": "AI-ModelScope/stable-diffusion-v1-5",
+    "SD15_INPAINT_PATH": "AI-ModelScope/stable-diffusion-inpainting",
+    "SDXL_MODEL_PATH": "AI-ModelScope/stable-diffusion-xl-base-1.0",
+    "COGVIDEOX_MODEL_PATH": "AI-ModelScope/CogVideoX-2b",
 }
 # These examples use a Hub ID internally even when all CLI paths are local.
 IMPLICIT = {"diffusers-gligen": "GLIGEN", "diffusers-vqgan": "VGG19"}
-COMPONENTS = {
-    "KANDINSKY_PRIOR_PATH": (
-        "prior",
-        "image_encoder",
-        "image_processor",
-        "text_encoder",
-        "tokenizer",
-        "scheduler",
-    ),
-    "KANDINSKY_DECODER_PATH": ("unet", "movq", "scheduler"),
-    "GLIGEN": ("unet", "vae", "text_encoder", "tokenizer", "scheduler"),
+
+# Manifest variable -> Hub repository. Keep the dataset card with the data:
+# load_dataset uses its split definitions, image features and column types.
+DATASETS = {
+    "DOG_EXAMPLE_PATH": "diffusers/dog-example",
+    "CAT_TOY_EXAMPLE_PATH": "diffusers/cat_toy_example",
+    "NOUNS_DATASET_PATH": "m1guelpf/nouns",
+    "NARUTO_DATASET_PATH": "lambdalabs/naruto-blip-captions",
+    "IMAGE_TEXT_DATASET_PATH": "hf-internal-testing/dummy_image_text_data",
+    "IMAGE_CLASS_DATASET_PATH": "hf-internal-testing/dummy_image_class_data",
+    "FILL10_DATASET_PATH": "hf-internal-testing/fill10",
+    "PIX2PIX_DATASET_PATH": "fusing/instructpix2pix-1000-samples",
+    "CARTOON_DATASET_PATH": "instruction-tuning-sd/cartoonization",
+    "PICKASCORE_DATASET_PATH": "kashif/pickascore",
+    "ICON_DATASET_PATH": "linoyts/3d_icon",
+    "CIFAR10_DATASET_PATH": "uoft-cs/cifar10",
+    "WIKITEXT_DATASET_PATH": "Salesforce/wikitext",
+    "DISNEY_DATASET_PATH": "Wild-Heart/Disney-VideoGeneration-Dataset",
+    "POTATO_DATASET_PATH": "gzguevara/mr_potato_head_masked",
+    "CAT_TOY_DATASET_PATH": "gzguevara/cat_toy_masked",
+    "CC12M_SHARD_PATH": "laion/conceptual-captions-12m-webdataset",
+    "ORPO_SHARD_PATH": "sayakpaul/pickapic_v2_webdataset",
+    "LAION_DATASET_PATH": "jasonhuang23/laion_small_test",
 }
+
+REPOS = DATASETS | MODELS
+
+# The two large WDS sources are read as complete, unmodified upstream shards.
+SHARDS = {
+    "CC12M_SHARD_PATH": ("data/00000.tar", 1102499840),
+    "ORPO_SHARD_PATH": ("00000.tar", 879421440),
+}
+WIKITEXT_CONFIG = "wikitext-2-raw-v1"
+JPEG_COUNTS = {"DOG_EXAMPLE_PATH": 5, "CAT_TOY_EXAMPLE_PATH": 6}
+DATA_FILES = {
+    **{key: [name] for key, (name, _) in SHARDS.items()},
+    **{key: ["*.jpeg"] for key in JPEG_COUNTS},
+    "WIKITEXT_DATASET_PATH": [f"{WIKITEXT_CONFIG}/*"],
+    "LAION_DATASET_PATH": ["part_1/*.tar"],
+}
+
+
+# Per missing file, decimal MB. Cached files have no size limit.
+LIMIT = 1_200_000_000
+ORIGIN = "https://huggingface.co"
+MIRROR = "https://hf-mirror.com"
+MODELSCOPE = "modelscope"
+FILE_ONLY = {"VGG19": "model.safetensors", "DDPM_CONFIG_PATH": "config.json"}
 SINGLE = {"DINOV2_MODEL_PATH", "SDXL_VAE_PATH", "SD_VAE_PATH", "QWEN_MODEL_PATH"}
+TEXT = {"text_encoder", "tokenizer", "scheduler"}
+UNET = TEXT | {"unet", "vae"}
+TRANSFORMER = TEXT | {"vae", "transformer"}
+OPTIONAL = {"feature_extractor", "safety_checker", "tokenizer_2", "text_encoder_2"}
+SDXL_WEIGHTS = {"unet", "vae", "text_encoder", "text_encoder_2"}
+VOCABULARY = ("vocab.json", "tokenizer.json", "spiece.model", "tokenizer.model")
+# The same required components drive validation and the cold download filter.
+COMPONENTS = {
+    "KANDINSKY_PRIOR_PATH": TEXT | {"prior", "image_encoder", "image_processor"},
+    "KANDINSKY_DECODER_PATH": {"unet", "movq", "scheduler"},
+    "GLIGEN": UNET,
+    "SD15_MODEL_PATH": UNET,
+    "SD15_INPAINT_PATH": UNET,
+    "INSTRUCT_PIX2PIX_MODEL_PATH": UNET,
+    "SDXL_MODEL_PATH": UNET | {"text_encoder_2", "tokenizer_2"},
+    "AMUSED_MODEL_PATH": TEXT | {"vqvae", "transformer"},
+}
+
+
+def required_components(key):
+    if key in SINGLE or key in FILE_ONLY:
+        return set()
+    return COMPONENTS.get(key, TRANSFORMER)
+
+
+def fp16_components(example, args):
+    if "--variant fp16" not in args:
+        return set()
+    # Textual inversion leaves both text encoders at default precision.
+    if example == "examples/textual_inversion/textual_inversion_sdxl.py":
+        return {"unet", "vae"}
+    return SDXL_WEIGHTS
+
+
+def patterns(key, fp16):
+    if key in DATASETS:
+        return DATA_FILES.get(key), None
+    if key in FILE_ONLY:
+        return [FILE_ONLY[key]], None
+    ignore = ["*.onnx*", "*.ckpt", "*.msgpack", "*.fp16.*", "*.fp16-*.safetensors"]
+    if key in SINGLE:
+        return ["*.json", "*.txt", "*.model", "*.safetensors", "*.bin"], ignore + ["onnx/*"]
+    if fp16:
+        allow = ["model_index.json", "scheduler/*", "tokenizer*/*"]
+        for name in sorted(SDXL_WEIGHTS):
+            stem = "model" if name.startswith("text_encoder") else "diffusion_pytorch_model"
+            variant = ".fp16" if name in fp16 else ""
+            allow.extend([f"{name}/config.json", f"{name}/{stem}{variant}.safetensors"])
+        return allow, None
+    components = required_components(key)
+    allow = [] if key == "GLIGEN" else ["model_index.json"]
+    if key == "KANDINSKY_DECODER_PATH":
+        allow.append("README.md")
+    elif key not in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
+        components = components | OPTIONAL
+    if key in ("SD15_MODEL_PATH", "PIXART_MODEL_PATH", "SDXL_MODEL_PATH"):
+        ignore.extend(f"{d}/*.bin" for d in ("unet", "vae", "text_encoder*", "transformer"))
+    return allow + [f"{name}/*" for name in sorted(components)], ignore
+
+
+def present(path):
+    return path.is_file() and path.stat().st_size > 0
 
 
 def read(path):
-    if not path.is_file() or not path.stat().st_size:
+    if not present(path):
         raise ValueError(f"missing or empty: {path}")
     return path.read_text(encoding="utf-8-sig")
 
@@ -78,110 +180,79 @@ def read(path):
 class DamagedFiles(ValueError):
     def __init__(self, files):
         self.files = files
-        super().__init__(f"missing or invalid model files: {files}")
+        super().__init__(f"missing or invalid files: {files}")
 
 
-def check_weights(files):
-    from safetensors import SafetensorError, safe_open
-
-    bad = []
-    for path in files:
-        if not path.is_file():
-            raise FileNotFoundError(path)
+def check_files(paths, key):
+    """Validate a batch once and retain only the parsed indexes for weight lookup."""
+    bad, indexes = set(), {}
+    for path in paths:
         try:
-            if path.suffix == ".safetensors":
-                with safe_open(path, framework="np") as handle:
-                    if not handle.keys():
-                        bad.append(path)
-            else:
+            if not present(path):
+                raise ValueError("missing or empty")
+            ext = path.suffix
+            if ext == ".json" and key in MODELS:
+                refs = config(path, key)
+                if refs is not None:
+                    indexes[path] = refs
+            elif ext == ".safetensors":
+                with safe_open(path, framework="np") as weights:
+                    if not weights.keys():
+                        raise ValueError("empty weights")
+            elif ext == ".bin" and key in MODELS:
                 with zipfile.ZipFile(path) as archive:
                     if not archive.namelist() or archive.testzip() is not None:
-                        bad.append(path)
-        except (SafetensorError, zipfile.BadZipFile) as exc:
-            if isinstance(exc, SafetensorError) and "header" not in str(exc).lower():
+                        raise ValueError("invalid weights")
+            elif ext == ".parquet":
+                import pyarrow.parquet as pq
+
+                if not pq.read_metadata(path).num_rows:
+                    raise ValueError("empty split")
+            elif ext == ".tar":
+                with tarfile.open(path, "r:") as archive:
+                    if not archive.next():
+                        raise ValueError("empty shard")
+            elif ext == ".jpeg":
+                from PIL import Image
+
+                with Image.open(path) as image:
+                    image.verify()
+        except (ValueError, SafetensorError, zipfile.BadZipFile, tarfile.TarError, OSError) as exc:
+            if isinstance(exc, OSError) and exc.errno:
                 raise
-            print(f"Invalid weight {path}: {exc}", flush=True)
-            bad.append(path)
+            print(f"Invalid {path}: {exc}", flush=True)
+            bad.add(path)
     if bad:
         raise DamagedFiles(bad)
+    return indexes
 
 
-def weight_files(folder, fp16):
+def weight_files(folder, fp16, indexes):
     variant = ".fp16" if fp16 else ""
     for stem in ("diffusion_pytorch_model", "model", "pytorch_model"):
         for ext in ("safetensors", "bin"):
             name = f"{stem}{variant}.{ext}"
             index = folder / (name + ".index.json")
-            if index.exists():
-                names = set(config(index)["weight_map"].values())
-                files = {folder / x for x in names}
-            elif (folder / name).is_file():
-                files = {folder / name}
-            else:
-                continue
-            if not files:
-                raise ValueError(f"empty index: {index}")
-            return files
+            if index in indexes:
+                return indexes[index]
+            if (folder / name).is_file():
+                return {folder / name}
     raise ValueError(f"missing {variant or 'default'} weights: {folder}")
 
 
-def validate_hub_ref(root, key):
-    # The decoder model card links back to the prior by ID. GLIGEN and timm
-    # also resolve main via the Hub rather than receiving a snapshot path.
-    if key in (*IMPLICIT.values(), "KANDINSKY_PRIOR_PATH"):
-        revision = read(root.parent.parent / "refs/main").strip()
-        if root.name != revision or not re.fullmatch(r"[0-9a-f]{40}", revision):
-            raise ValueError(f"unresolvable Hub revision: {root}")
-
-
-SDXL_MIXED = frozenset({"unet", "vae"})
-
-
-def fp16_components(example, key, args):
-    if key != "SDXL_MODEL_PATH" or "--variant fp16" not in args:
-        return frozenset()
-    # Textual inversion passes variant only to the UNet and VAE.
-    if example == "examples/textual_inversion/textual_inversion_sdxl.py":
-        return SDXL_MIXED
-    return SDXL_MIXED | {"text_encoder", "text_encoder_2"}
-
-
-def required_components(key):
-    if key in COMPONENTS:
-        return set(COMPONENTS[key])
-    if key in SINGLE or key in ("DDPM_CONFIG_PATH", "VGG19"):
-        return set()
-    required = {"scheduler", "tokenizer", "text_encoder"}
-    required.add("vqvae" if key == "AMUSED_MODEL_PATH" else "vae")
-    if key == "SDXL_MODEL_PATH":
-        required.update(("text_encoder_2", "tokenizer_2", "unet"))
-    elif key in ("SD15_MODEL_PATH", "SD15_INPAINT_PATH", "INSTRUCT_PIX2PIX_MODEL_PATH"):
-        required.add("unet")
-    else:
-        required.add("transformer")
-    return required
-
-
-def pipeline_components(index):
-    return {
-        name
-        for name, spec in index.items()
-        if not name.startswith("_") and isinstance(spec, list) and any(spec)
-    }
-
-
-def config(path, key=None):
-    """Validate cached and newly downloaded configuration files identically."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"missing config: {path}") from exc
+def config(path, key):
+    """Return pipeline components or weight paths for index files."""
+    data = json.loads(read(path))
     if not isinstance(data, dict) or (
         not data and path.name.endswith(("config.json", "tokenizer.json", "vocab.json"))
     ):
         raise ValueError(f"invalid configuration: {path}")
     if path.name == "model_index.json":
-        components = pipeline_components(data)
+        components = {
+            name
+            for name, spec in data.items()
+            if not name.startswith("_") and isinstance(spec, list) and any(spec)
+        }
         if not required_components(key) <= components or any(
             not re.fullmatch(r"[A-Za-z0-9_-]+", name)
             or len(data[name]) != 2
@@ -189,22 +260,16 @@ def config(path, key=None):
             for name in components
         ):
             raise ValueError(f"invalid pipeline components: {path}")
-    elif ".safetensors.index." in path.name or ".bin.index." in path.name:
+        return components
+    if ".safetensors.index." in path.name or ".bin.index." in path.name:
         weights = data.get("weight_map")
-        if (
-            not isinstance(weights, dict)
-            or not weights
-            or any(
-                not isinstance(name, str)
-                or Path(name).name != name
-                or not name.endswith(
-                    ".safetensors" if ".safetensors." in path.name else ".bin"
-                )
-                for name in weights.values()
-            )
-        ):
+        ext = ".safetensors" if ".safetensors." in path.name else ".bin"
+        if not isinstance(weights, dict) or not weights:
             raise ValueError(f"invalid weight map: {path}")
-    return data
+        for name in weights.values():
+            if not isinstance(name, str) or Path(name).name != name or not name.endswith(ext):
+                raise ValueError(f"invalid shard in {path}")
+        return {path.parent / name for name in weights.values()}
 
 
 def component_config(name):
@@ -217,114 +282,131 @@ def component_config(name):
     return "config.json"
 
 
-def validate_configs(root, key):
-    # Collect all repairable files in one pass so multiple bad components
-    # do not consume the three attempts one file at a time.
+def validate(root, key, fp16):
+    if key in DATASETS:
+        return validate_dataset(root, key)
+
     components = required_components(key)
-    bad = []
-
-    def inspect(path):
-        try:
-            return config(path, key)
-        except ValueError as exc:
-            print(f"Invalid config {path}: {exc}", flush=True)
-            bad.append(path)
-            return {}
-
     index = root / "model_index.json"
     if components and key != "GLIGEN":
-        components.update(pipeline_components(inspect(index)))
-    paths = set()
-    if key in SINGLE or key == "DDPM_CONFIG_PATH":
-        paths.add(root / "config.json")
+        components = check_files([index], key)[index]
+    paths = {root / name / component_config(name) for name in components}
+    if key in SINGLE or key in FILE_ONLY:
+        paths.add(root / FILE_ONLY.get(key, "config.json"))
     if key == "QWEN_MODEL_PATH":
         paths.update((root / "tokenizer.json", root / "tokenizer_config.json"))
-    for name in components:
-        folder = root / name
-        paths.add(folder / component_config(name))
-
-        if name.startswith("tokenizer") and key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
-            paths.add(folder / "vocab.json")
+    if key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
+        paths.update([root / "tokenizer/vocab.json", root / "tokenizer/merges.txt"])
     for folder in [root, *(root / name for name in components)]:
-        for path in folder.glob("*.json"):
-            if (
-                path.name.endswith("config.json")
-                or path.name
-                in (
-                    "tokenizer.json",
-                    "vocab.json",
-                    "special_tokens_map.json",
-                    "added_tokens.json",
-                    "configuration.json",
-                    "chat_template.json",
-                )
-                or ".index." in path.name
-            ):
-                paths.add(path)
-        # An interrupted snapshot may have the shards but no index.
-        for path in folder.glob("*-00001-of-*"):
+        # Validate optional tokenizer, generation and shard metadata too.
+        paths.update(folder.glob("*.json"))
+        for shard in folder.glob("*-00001-of-*"):
             match = re.fullmatch(
                 r"(model|diffusion_pytorch_model|pytorch_model)-00001-of-\d+\.(safetensors|bin)",
-                path.name,
+                shard.name,
             )
             if match:
-                stem, ext = match.groups()
-                if not (folder / f"{stem}.{ext}").is_file():
-                    paths.add(folder / f"{stem}.{ext}.index.json")
-    for path in sorted(paths):
-        inspect(path)
-    if bad:
-        raise DamagedFiles(bad)
-    return components
-
-
-def validate(root, key, fp16):
-    validate_hub_ref(root, key)
-    components = validate_configs(root, key)
-    if key == "VGG19":
-        # timm reads the architecture from its registry and the weights from HF.
-        check_weights([root / "model.safetensors"])
-        return
-    if key == "DDPM_CONFIG_PATH":
-        return
-    if key in SINGLE:
-        check_weights(weight_files(root, False))
-        return
+                name = ".".join(match.groups())
+                if not (folder / name).is_file():
+                    paths.add(folder / (name + ".index.json"))
+    indexes = check_files(paths - {index}, key)
     if key == "KANDINSKY_DECODER_PATH":
-        if MODELS["KANDINSKY_PRIOR_PATH"][0] not in read(root / "README.md"):
+        if MODELS["KANDINSKY_PRIOR_PATH"] not in read(root / "README.md"):
             raise ValueError("decoder model card does not reference the cached prior")
-    files = set()
+    files = weight_files(root, False, indexes) if key in SINGLE else set()
     for name in components:
         folder = root / name
         if name.startswith("tokenizer"):
-            if key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
-                read(folder / "merges.txt")
-            elif not any(
-                p.is_file() and p.stat().st_size
-                for p in folder.glob("*")
-                if p.name
-                in ("vocab.json", "tokenizer.json", "spiece.model", "tokenizer.model")
-            ):
+            if not any(present(folder / file) for file in VOCABULARY):
                 raise ValueError(f"missing vocabulary: {folder}")
         elif component_config(name) == "config.json":
-            files.update(weight_files(folder, name in fp16))
-    check_weights(files)
+            files.update(weight_files(folder, name in fp16, indexes))
+    check_files(files, key)
+    return root
 
 
-def candidates(base, prefix, repo):
-    snapshots = base / (prefix + repo.replace("/", "--"))
-    ref = snapshots / "refs/main"
+def image_directory(folder):
+    # DreamBooth opens every entry, including .gitattributes on shared snapshots.
+    if all(p.suffix == ".jpeg" for p in folder.iterdir()):
+        return folder
+    links = (
+        Path(os.environ["GITHUB_WORKSPACE"]) / "ci_patch" / folder.parent.parent.name / folder.name
+    )
+    links.mkdir(parents=True, exist_ok=True)
+    for image in folder.glob("*.jpeg"):
+        link = links / image.name
+        if not link.is_symlink():
+            link.symlink_to(image.absolute())
+    return links
+
+
+def validate_dataset(root, key):
+    if key in SHARDS:
+        name, size = SHARDS[key]
+        path = root / name
+        if not path.is_file() or path.stat().st_size != size:
+            raise DamagedFiles({path})
+        check_files([path], key)
+        return path
+    if key in JPEG_COUNTS:
+        images = list(root.glob("*.jpeg"))
+        if len(images) < JPEG_COUNTS[key]:
+            raise ValueError("incomplete JPEG dataset")
+        check_files(images, key)
+        return image_directory(root)
+    if key == "LAION_DATASET_PATH":
+        files = [root / f"part_1/{i:05d}.tar" for i in range(4)]
+    elif key == "DISNEY_DATASET_PATH":
+        videos = read(root / "videos.txt").splitlines()
+        if not videos or len(videos) != len(read(root / "prompt.txt").splitlines()):
+            raise ValueError("video and prompt counts differ")
+        files = [root / name.strip() for name in videos]
+    elif key == "ICON_DATASET_PATH":
+        meta = root / "metadata.jsonl"
+        try:
+            files = [root / json.loads(line)["file_name"] for line in read(meta).splitlines()]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise DamagedFiles({meta}) from exc
+    else:
+        files = []
+        if key == "WIKITEXT_DATASET_PATH":
+            root /= WIKITEXT_CONFIG
+            folder, splits = root, ("train", "test", "validation")
+        elif key == "PICKASCORE_DATASET_PATH":
+            folder, splits = root, ("validation",)
+        else:
+            files.append(root / "README.md")
+            if key in ("NARUTO_DATASET_PATH", "NOUNS_DATASET_PATH"):
+                files.append(root / "dataset_infos.json")
+            folder = root / ("plain_text" if key == "CIFAR10_DATASET_PATH" else "data")
+            has_test = key in (
+                "POTATO_DATASET_PATH",
+                "CAT_TOY_DATASET_PATH",
+                "CIFAR10_DATASET_PATH",
+            )
+            splits = ("train", "test") if has_test else ("train",)
+        for split in splits:
+            parts = sorted(folder.glob(f"{split}*-of-*.parquet"))
+            if not parts or any(
+                f"-{i:05d}-of-{len(parts):05d}" not in f.name for i, f in enumerate(parts)
+            ):
+                raise ValueError(f"Incomplete {split} split")
+            files.extend(parts)
+    check_files(files, key)
+    return root
+
+
+def snapshots(hub, *, require_main=False, legacy=False):
+    ref = hub / "refs/main"
     if ref.is_file():
         revision = ref.read_text().strip()
         if re.fullmatch(r"[0-9a-f]{40}", revision):
-            yield snapshots / "snapshots" / revision
-    else:
-        # Old seeded caches may not have refs/main.
-        yield from sorted(
-            (snapshots / "snapshots").glob("*"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+            yield hub / "snapshots" / revision, not legacy
+    elif not require_main:
+        # Older preloads may have snapshots but no refs/main.
+        roots = (hub / "snapshots").glob("*")
+        for path in sorted(roots, key=lambda p: p.stat().st_mtime, reverse=True):
+            yield path, False
 
 
 def ms_model_dir(mirror):
@@ -333,11 +415,11 @@ def ms_model_dir(mirror):
     return Path(get_model_masked_directory(str(MS_MODELS / mirror), mirror))
 
 
-def cached(repo, mirror):
+def cached(key, hub, mirror):
+    """Yield cache paths and whether they can be repaired in place."""
     if mirror:
         standard = ms_model_dir(mirror)
-        yield standard
-        # Reuse complete legacy snapshots read-only. Never fill or repair them in place.
+        yield standard, True
         base = MS_MODELS.parent
         roots = [MS_MODELS, base]
         if base.name == "hub":
@@ -346,279 +428,235 @@ def cached(repo, mirror):
             for name in dict.fromkeys((mirror, mirror.replace(".", "___"))):
                 path = old / name
                 if path != standard and not path.is_symlink():
-                    yield path
-            yield from candidates(old, "", mirror)
-    yield from candidates(HF, "models--", repo)
+                    yield path, False
+            yield from snapshots(old / mirror.replace("/", "--"), legacy=True)
+    implicit = key in (*IMPLICIT.values(), "KANDINSKY_PRIOR_PATH")
+    yield from snapshots(hub, require_main=implicit)
+    if key == "CC12M_SHARD_PATH":
+        yield Path(get_dataset_cache_dir(DATASETS[key])).resolve(), False
 
 
-def patterns(key, fp16):
-    if key == "SDXL_MODEL_PATH" and fp16:
-        allow = ["model_index.json", "scheduler/*", "tokenizer*/*"]
-        for name in ("text_encoder", "text_encoder_2", "unet", "vae"):
-            stem = (
-                "model"
-                if name.startswith("text_encoder")
-                else "diffusion_pytorch_model"
-            )
-            variant = ".fp16" if name in fp16 else ""
-            allow.extend([f"{name}/config.json", f"{name}/{stem}{variant}.safetensors"])
-        return allow, None
-    if key == "VGG19":
-        return ["model.safetensors"], None
-    if key in COMPONENTS:
-        allow = [f"{name}/*" for name in COMPONENTS[key]]
-        if key != "GLIGEN":
-            allow.append("model_index.json")
-        if key == "KANDINSKY_DECODER_PATH":
-            allow.append("README.md")
-        return allow, ["*.fp16.*", "*.onnx*", "*.msgpack"]
-    if key == "DDPM_CONFIG_PATH":
-        return ["config.json"], None
-    if key in SINGLE:
-        return ["*.json", "*.txt", "*.model", "*.safetensors", "*.bin"], [
-            "*.fp16.*",
-            "onnx/*",
-        ]
-    # Exclude root single-file checkpoints and unused variants.
-    allow = ["model_index.json", "scheduler/*", "tokenizer*/*", "feature_extractor/*"]
-    for component in (
-        "unet",
-        "transformer",
-        "vae",
-        "vqvae",
-        "text_encoder",
-        "text_encoder_2",
-        "safety_checker",
-    ):
-        allow.append(component + "/*")
-    ignore = [
-        "*.onnx",
-        "*.onnx_data",
-        "*.ckpt",
-        "*.msgpack",
-        "*.fp16.*",
-        "*.fp16-*.safetensors",
-    ]
-    if key in ("SD15_MODEL_PATH", "PIXART_MODEL_PATH", "SDXL_MODEL_PATH"):
-        ignore.extend(
-            f"{d}/*.bin" for d in ("unet", "vae", "text_encoder*", "transformer")
-        )
-    return allow, ignore
-
-
-def find_local(key, fp16, repo, mirror):
-    damaged = (None, [])
-    snapshots = HF / ("models--" + repo.replace("/", "--")) / "snapshots"
-    for root in cached(repo, mirror):
-        if root.is_dir():
-            try:
-                validate(root, key, fp16)
-                return root, []
-            except DamagedFiles as exc:
-                print(f"Invalid cache {root}: {exc}", flush=True)
-                if (mirror and root == ms_model_dir(mirror)) or (
-                    root.parent == snapshots
-                    and re.fullmatch(r"[0-9a-f]{40}", root.name)
-                ):
-                    damaged = (root, exc.files)
-            except Exception as exc:
-                print(f"Skipping incomplete cache {root}: {exc}", flush=True)
-    return damaged
-
-
-HF_ORIGIN = "https://huggingface.co"
-HF_MIRROR = "https://hf-mirror.com"
-RETRY_DELAY_SECONDS = 60
-_endpoint = None
-
-
-def wait_for_retry(repo):
-    print(f"Retrying {repo} in {RETRY_DELAY_SECONDS}s", flush=True)
-    time.sleep(RETRY_DELAY_SECONDS)
+RETRYABLE = (
+    DamagedFiles,
+    TimeoutError,
+    ConnectionError,
+    httpx.TransportError,
+    requests.ConnectionError,
+    requests.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
 
 
 def transient(exc):
-    from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
-
-    # Hub wraps HTTP errors in LocalEntryNotFoundError. Inspect the cause,
-    # not the "not found" message or a local file/permission error.
-    while exc is not None:
+    # Hub can wrap either a transport failure or an actual 404.
+    while exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if status is not None:
             return status in (408, 429) or 500 <= status < 600
-        if isinstance(
-            exc, (ConnectionError, TimeoutError, RequestsConnectionError, Timeout)
-        ) or type(exc).__name__ in (
-            "ConnectError",
-            "ConnectTimeout",
-            "ReadTimeout",
-            "ReadTimeoutError",
-            "ReadError",
-            "RemoteProtocolError",
-            "ProtocolError",
-            "ProxyError",
-            "ChunkedEncodingError",
-        ):
+        if isinstance(exc, RETRYABLE):
             return True
         exc = exc.__cause__ or exc.__context__
     return False
 
 
-def hub_download(fn, repo, *args, last_try=None, **kwargs):
-    """Select a source on the first cache miss, before any transfer."""
-    global _endpoint
-    import requests
-
-    dataset = kwargs.get("repo_type") == "dataset"
-    if constants.HF_HUB_OFFLINE:
-        raise RuntimeError(f"Cannot download {repo} with HF_HUB_OFFLINE enabled")
-    if _endpoint is None:
-        _endpoint = HF_ORIGIN
-        kind = "datasets" if dataset else "models"
+def retry(repo, sources, operation):
+    for attempt in range(3):
         try:
-            with requests.get(
-                f"{HF_ORIGIN}/api/{kind}/{repo}", timeout=8, stream=True
-            ) as probe:
-                probe.raise_for_status()
-        except requests.RequestException as exc:
-            if transient(exc):
-                print(
-                    f"HF probe failed ({type(exc).__name__}), using {HF_MIRROR}",
-                    flush=True,
-                )
-                _endpoint = HF_MIRROR
-
-    # resolve() already retries models under the model lock. Never nest two
-    # three-attempt loops. Dataset downloads share the same endpoint choice.
-    attempts = 3 if dataset else 1
-    for attempt in range(1, attempts + 1):
-        if last_try and attempt == attempts:
-            return last_try()
-        endpoint = _endpoint
-        if endpoint == HF_MIRROR:
-            # The SDK reads the Xet flag at import time. Never send a Hub token to the mirror.
-            constants.HF_HUB_DISABLE_XET = True
-            kwargs["token"] = False
-        print(f"Downloading {repo} via {endpoint}", flush=True)
-        try:
-            return fn(repo, *args, endpoint=endpoint, **kwargs)
+            return operation(sources[min(attempt, len(sources) - 1)])
         except Exception as exc:
-            if not transient(exc):
+            if attempt == 2 or not transient(exc):
                 raise
-            if endpoint == HF_ORIGIN:
-                print(
-                    f"HF transfer failed ({type(exc).__name__}), switching to {HF_MIRROR}",
-                    flush=True,
-                )
-                _endpoint = HF_MIRROR
-            if attempt == attempts:
-                raise
-            wait_for_retry(repo)
+            print(f"{repo}: {exc}, retrying in 60s ({attempt + 1}/3)", flush=True)
+            time.sleep(60)
 
 
-def download(key, fp16, repo, mirror):
+def check_limit(repo, name, size):
+    if not isinstance(size, int) or size <= 0:
+        raise ValueError(f"{repo}/{name}: unknown size, refusing download")
+    if size >= LIMIT:
+        target = "only this TAR shard" if name.endswith(".tar") else "this resource"
+        raise RuntimeError(
+            f"{repo}/{name}: {size:,} bytes >= {LIMIT:,}. Request a preload of {target} via sync-tools."
+        )
+
+
+def missing_files(root, sizes, key, fp16, damaged):
+    repo = REPOS[key]
+    # Preflight all missing files before starting the first download.
     allow, ignore = patterns(key, fp16)
-    if mirror:
-        from modelscope import snapshot_download
+    names = damaged | set(filter_repo_objects(sizes, allow_patterns=allow, ignore_patterns=ignore))
+    if not names:
+        raise ValueError(f"{repo}: no matching files")
+    missing = {}
+    for name in sorted(names):
+        path = root / name
+        if ".." in Path(name).parts or Path(name).anchor or "\\" in name:
+            raise ValueError(f"Invalid repository path: {name}")
+        size = sizes.get(name)
+        if name not in damaged and path.is_file() and path.stat().st_size == size:
+            continue
+        check_limit(repo, name, size)
+        if key in SHARDS and size != SHARDS[key][1]:
+            raise ValueError(f"{repo}/{name}: unexpected shard size")
+        missing[name] = size
 
-        print(f"Cache miss: {mirror}, downloading to {MS_MODELS}", flush=True)
-        return Path(
-            snapshot_download(
-                mirror,
-                allow_file_pattern=allow,
-                ignore_file_pattern=ignore,
-            )
-        )
-
-    from huggingface_hub import snapshot_download
-
-    print(f"Cache miss: {repo}, downloading to {HF}", flush=True)
-    return Path(
-        hub_download(
-            snapshot_download,
-            repo,
-            allow_patterns=allow,
-            ignore_patterns=ignore,
-        )
-    )
+    return missing
 
 
-def repair(root, files, repo, mirror, key):
-    from huggingface_hub import hf_hub_download
-
-    ms = mirror and root == ms_model_dir(mirror)
-    snapshots = HF / ("models--" + repo.replace("/", "--")) / "snapshots"
-    if not ms and (
-        root.parent != snapshots or not re.fullmatch(r"[0-9a-f]{40}", root.name)
-    ):
-        raise ValueError(f"Unexpected Hub snapshot: {root}")
-    if root.resolve() != root or any(p.parent.resolve() != p.parent for p in files):
-        raise ValueError(
-            f"Refusing to replace files through redirected directories: {root}"
-        )
-
-    for path in files.copy():
-        name = path.relative_to(root).as_posix()
-        print(f"Repairing {path} via the SDK cache", flush=True)
-        # The SDK can skip an existing entry. Retain only that entry for rollback,
-        # never move a symlink's shared blob or redirect downloads to a staging dir.
+def fetch_files(root, missing, fetch, key, damaged, source):
+    print(f"Downloading {REPOS[key]} via {source}: {len(missing)} files", flush=True)
+    for name, size in missing.items():
+        path = root / name
+        if path.parent.resolve() != path.parent:
+            raise ValueError(f"Redirected cache directory: {path.parent}")
         backup = None
         if path.is_file() or path.is_symlink():
             backup = path.rename(path.with_name(f".{path.name}.{uuid4().hex}.bak"))
         try:
-            if ms:
-                from modelscope.hub.file_download import model_file_download
-
-                model_file_download(mirror, name)
-            else:
-                hub_download(
-                    hf_hub_download, repo, name, revision=root.name, force_download=True
-                )
-            if path.suffix == ".json":
-                config(path, key)
-            else:
-                check_weights([path])
+            # The ModelScope SDK has no force_download flag. We moved the bad file aside.
+            force = source != MODELSCOPE and (backup or name in damaged)
+            landed = Path(fetch(name, force_download=True) if force else fetch(name))
+            if landed.parent.resolve() / landed.name != path:
+                raise ValueError(f"Unexpected cache location: {landed}")
+            if not path.is_file() or path.stat().st_size != size:
+                raise DamagedFiles({path})
+            check_files([path], key)
         except BaseException:
+            damaged.add(name)
             if backup:
                 backup.replace(path)
             raise
         if backup:
             backup.unlink()
-        files.remove(path)
+        damaged.discard(name)
+
+
+def ms_plan(key):
+    from modelscope.hub.api import HubApi
+    from modelscope.hub.file_download import dataset_file_download, model_file_download
+
+    api = HubApi()
+    repo = MS_MIRRORS.get(key, REPOS[key])
+    if key in SHARDS:
+        root = Path(get_dataset_cache_dir(repo)).resolve()
+        entries = api.get_dataset_files(repo, revision="master")
+        fetch = partial(dataset_file_download, repo, revision="master")
+    else:
+        root = ms_model_dir(repo)
+        entries = api.get_model_files(repo, revision="master", recursive=True)
+        fetch = partial(model_file_download, repo, revision="master")
+    sizes = {e["Path"]: e.get("Size") for e in entries if e["Type"] != "tree"}
+    return root, sizes, fetch
 
 
 def resolve(key, fp16=frozenset()):
-    repo, mirror = MODELS[key]
-    lock = (
-        (MS_MODELS if mirror else HF) / ".locks" / (repo.replace("/", "--") + ".lock")
-    )
+    kind = "dataset" if key in DATASETS else "model"
+    repo, mirror = REPOS[key], MS_MIRRORS.get(key)
+    hub = HF / repo_folder_name(repo_id=repo, repo_type=kind)
+    lock = (MS_MODELS if mirror else HF) / ".locks" / (repo.replace("/", "--") + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
-    # Keep every check and retry under one lock, even across SDXL variants.
-    # The job timeout bounds the wait; large downloads may exceed 30 minutes.
+    # One lock covers validation, repairs, retries and both SDXL variants.
     with FileLock(str(lock)):
-        root, files = find_local(key, fp16, repo, mirror)
-        if root and not files:
-            return root
-        for attempt in range(1, 4):
-            print(f"Preparing {repo} (attempt {attempt}/3)", flush=True)
+        revision, damaged = None, set()
+        for root, repairable in cached(key, hub, mirror):
+            if not root.is_dir():
+                continue
             try:
-                if files:
-                    repair(root, files, repo, mirror, key)
-                else:
-                    root = download(key, fp16, repo, mirror)
-                try:
-                    validate(root, key, fp16)
-                except DamagedFiles as exc:
-                    files = exc.files
-                    raise
-                return root
-            except Exception as exc:
-                print(f"{repo} attempt {attempt}/3 failed: {exc}", flush=True)
-                if attempt == 3:
-                    raise
-                if not files and mirror:
-                    mirror = None
-                wait_for_retry(repo)
+                return validate(root, key, fp16)
+            except (ValueError, FileNotFoundError) as exc:
+                print(f"Incomplete cache {root}: {exc}", flush=True)
+                if repairable:
+                    revision = root.name if root.parent == hub / "snapshots" else None
+                    damaged = {p.relative_to(root).as_posix() for p in getattr(exc, "files", ())}
+
+        if constants.HF_HUB_OFFLINE:
+            raise RuntimeError(f"Cannot download {repo} with HF_HUB_OFFLINE enabled")
+        sources = [ORIGIN, MIRROR]
+        if key == "CC12M_SHARD_PATH":
+            sources.append(MODELSCOPE)
+        elif mirror and not revision:
+            sources = [MODELSCOPE] if damaged else [MODELSCOPE, ORIGIN, MIRROR]
+
+        def attempt(source):
+            nonlocal revision
+            if source == MODELSCOPE:
+                root, sizes, fetch = ms_plan(key)
+            else:
+                api = HfApi(endpoint=source, token=False)
+                info = api.repo_info(
+                    repo, repo_type=kind, revision=revision, files_metadata=True, timeout=30
+                )
+                if not re.fullmatch(r"[0-9a-f]{40}", info.sha or "") or (
+                    revision and revision != info.sha
+                ):
+                    raise ValueError(f"{repo}: unverified revision")
+                revision = info.sha
+                root = hub / "snapshots" / revision
+                sizes = {f.rfilename: f.size for f in info.siblings or []}
+                if source == MIRROR:
+                    constants.HF_HUB_DISABLE_XET = True
+                fetch = partial(api.hf_hub_download, repo, repo_type=kind, revision=revision)
+
+            missing = missing_files(root, sizes, key, fp16, damaged)
+            if missing:
+                fetch_files(root, missing, fetch, key, damaged, source)
+            try:
+                return root, validate(root, key, fp16)
+            except DamagedFiles as exc:
+                damaged.update(p.relative_to(root).as_posix() for p in exc.files)
+                raise
+
+        publish = not revision
+        root, path = retry(repo, sources, attempt)
+        # Pin implicit Hub IDs to the validated snapshot, never an older repaired revision.
+        if publish and root.parent == hub / "snapshots":
+            ref = hub / "refs/main"
+            ref.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ref.with_name(f"main.{uuid4().hex}.tmp")
+            tmp.write_text(root.name, encoding="ascii")
+            tmp.replace(ref)
+        return path
+
+
+def realfill(_source):
+    from datasets import DownloadManager, config
+    from datasets.utils.file_utils import hash_url_to_filename
+
+    # Use the existing datasets cache key. Codeload may omit Content-Length.
+    rev = "9d8d335324a4cbdce6c635268a87666092ecc74f"
+    url = f"https://codeload.github.com/thuanz123/realfill/zip/{rev}"
+    path = Path(config.DOWNLOADED_DATASETS_PATH) / hash_url_to_filename(url)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock"):
+        if not zipfile.is_zipfile(path):
+            if constants.HF_HUB_OFFLINE:
+                raise RuntimeError("RealFill archive missing in offline mode")
+            partial = path.with_suffix(".incomplete")
+            try:
+                with (
+                    requests.get(url, stream=True, timeout=30) as response,
+                    partial.open("wb") as out,
+                ):
+                    response.raise_for_status()
+                    size = int(response.headers.get("Content-Length", 0))
+                    if size:
+                        check_limit("RealFill", "archive.zip", size)
+                    for block in response.iter_content(1 << 16):
+                        check_limit("RealFill", "archive.zip", out.tell() + len(block))
+                        out.write(block)
+                if not zipfile.is_zipfile(partial):
+                    raise DamagedFiles({partial})
+                partial.replace(path)
+            finally:
+                partial.unlink(missing_ok=True)
+    root = Path(DownloadManager().extract(str(path))) / f"realfill-{rev}/data/flowerwoman"
+    refs = list((root / "ref").glob("*.jpg"))
+    if len(refs) != 3:
+        raise ValueError(f"Incomplete RealFill data at {root}")
+    check_files(
+        [*refs, root / "target/target.png", root / "target/mask.png"], "REALFILL_DATASET_PATH"
+    )
+    return root
 
 
 def main(example):
@@ -626,36 +664,26 @@ def main(example):
     entries = yaml.safe_load(manifest.read_text(encoding="utf-8"))["supported"]
     (entry,) = (e for e in entries if e["path"] == example)
     args = entry["overlay_args"]
-    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-        for key, repo in dataset_cache.DATASETS.items():
-            if any("${" + key + "}" in arg for arg in args):
-                path = dataset_cache.resolve(
-                    key, candidates(HF, "datasets--", repo), hub_download
-                )
-                print(f"{key}={path}", flush=True)
-                print(f"{key}={path}", file=env)
-        if entry["profile"] == "diffusers-realfill":
-            print(f"REALFILL_DATASET_PATH={dataset_cache.realfill()}", file=env)
-        implicit = IMPLICIT.get(entry["profile"])
-        if implicit == "VGG19":
-            from timm.models import get_pretrained_cfg
+    variables = set(re.findall(r"\$\{(\w+)\}", " ".join(args)))
+    implicit = IMPLICIT.get(entry["profile"])
+    if implicit == "VGG19":
+        from timm.models import get_pretrained_cfg
 
-            repo = get_pretrained_cfg("vgg19").hf_hub_id
-            if repo != MODELS[implicit][0]:
-                raise ValueError(f"Unexpected timm vgg19 weights: {repo}")
-        if implicit:
-            print(f"{implicit} cached at {resolve(implicit)}", flush=True)
-        if implicit or entry["profile"] in (
-            "diffusers-kandinsky",
-            "diffusers-kandinsky-prior",
-        ):
-            print("HF_HUB_OFFLINE=1", file=env)
-            print("TRANSFORMERS_OFFLINE=1", file=env)
-        for key in MODELS:
-            if any("${" + key + "}" in arg for arg in args):
-                root = resolve(key, fp16_components(example, key, args))
-                print(f"{key}={root}", flush=True)
-                print(f"{key}={root}", file=env)
+        if get_pretrained_cfg("vgg19").hf_hub_id != MODELS[implicit]:
+            raise ValueError("unexpected timm vgg19 weights")
+    if implicit:
+        print(f"{implicit} cached at {resolve(implicit)}", flush=True)
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+        for key in (*DATASETS, "REALFILL_DATASET_PATH", *MODELS):
+            if key not in variables:
+                continue
+            if key == "REALFILL_DATASET_PATH":
+                path = retry("RealFill", ["github"], realfill)
+            else:
+                fp16 = fp16_components(example, args) if key == "SDXL_MODEL_PATH" else set()
+                path = resolve(key, fp16)
+            print(f"{key}={path}", flush=True)
+            print(f"{key}={path}", file=env)
 
 
 if __name__ == "__main__":

@@ -35,7 +35,8 @@ if [[ ! -f "$LAUNCH_PATH" ]]; then
   exit 1
 fi
 
-export HF_DATASETS_OFFLINE=1
+# Pretrained weights, datasets and implicit Hub IDs were resolved by setup.
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 mkdir -p "$CI_OUTPUT_DIR"
 
 if command -v python3 >/dev/null 2>&1; then

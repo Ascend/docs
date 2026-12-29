@@ -46,10 +46,10 @@ scan:
     - examples/discrete_diffusion/sample_llada2.py
 
 supported:
-  # setup 准备标准缓存，训练直接读取原始数据，通过用例参数限制样本数或步数。
+  # 每个 job 先校验缓存，仅下载小于 1200 MB 的缺失或损坏文件。训练离线读取本地路径。
 
   # FLUX.2 Klein 4B LoRA（t2i）。传 --enable_npu_flash_attention 走
-  # transformer.set_attention_backend("_native_npu")；模型非 gated，setup 预下 ~15GB。
+  # transformer.set_attention_backend("_native_npu")，模型使用集群预载的权重。
   # 冻结 transformer ~7.2GB，LoRA + bf16 单卡放得下。
   - path: examples/dreambooth/train_dreambooth_lora_flux2_klein.py
     profile: diffusers-flux2-klein
@@ -135,7 +135,7 @@ supported:
       - --gradient_checkpointing
       - --mixed_precision bf16
     timeout_minutes: 300
-  # ORPO-WDS 直接读取 Pick-a-Pic v2 的原始首分片，保留成对图像、偏好标签和提示词。
+  # ORPO-WDS 仅读取 Pick-a-Pic v2 原始首分片 00000.tar，保留图像对、偏好标签和提示词。
   # --dataloader_num_workers 默认为 0，会导致除零，因此设为 1。
   - path: examples/research_projects/diffusion_orpo/train_diffusion_orpo_sdxl_lora_wds.py
     profile: diffusers-orpo-wds
@@ -203,9 +203,8 @@ supported:
       - --enable_npu_flash_attention
     timeout_minutes: 240
 
-  # PixArt-α ControlNet 使用 fill10。T5-XXL 文本编码器由 setup 预下（跳过用不上的
-  # fp16 分片省一半）。--train_batch_size 默认 16 必须压 1；bf16 + 梯度检查点
-  # 压显存。
+  # PixArt-α ControlNet 使用 fill10，T5-XXL 读取预载的默认精度权重。
+  # 将 --train_batch_size 从 16 降到 1，配合 bf16 和梯度检查点降低显存占用。
   - path: examples/research_projects/pixart/train_pixart_controlnet_hf.py
     profile: diffusers-pixart
     runner: linux-aarch64-a2-1
@@ -462,7 +461,7 @@ supported:
   # --use_lpl 启用 LPL loss，--enable_npu_flash_attention 覆盖 diffusers 的
   # NPU 专属接口（unet.enable_npu_flash_attention）。
   # 显存账同 t2i_sdxl（a2-2 + ZeRO-2 + bf16）。
-  # SDXL 走 setup 的 ModelScope sdxl 预下：运行时在线拉会走 hf-mirror→cas-bridge 冷下载，在 A3 卡死。
+  # SDXL 优先复用 ModelScope 缓存，训练只读本地模型。
   - path: examples/research_projects/lpl/train_sdxl_lpl.py
     profile: diffusers-sdxl-full
     launcher: accelerate-deepspeed
@@ -571,7 +570,7 @@ supported:
       - --mixed_precision no
     timeout_minutes: 180
 
-  # CogVideoX-2b LoRA。模型 ModelScope 预下；直接读取 Disney 原始视频及其完整提示词列表。
+  # CogVideoX-2b LoRA 优先复用 ModelScope 缓存，读取 Disney 原始视频及其完整提示词列表。
   # 默认 480x720/49 帧在 29.5GB 卡上 OOM，压到 256x256/9 帧（(n-1)%4==0 约束）。
   - path: examples/cogvideo/train_cogvideox_lora.py
     profile: diffusers-cogvideo
@@ -980,7 +979,7 @@ supported:
       - --class_conditional
     timeout_minutes: 120
 
-  # timm 的感知损失依赖 vgg19.tv_in1k，setup 提前缓存权重。
+  # timm 的感知损失依赖 vgg19.tv_in1k，setup 校验 Hub 缓存中的权重。
   # VQGAN（判别器 depth=6 下采样 64x，InstanceNorm 需 >1x1，resolution 至少 128）
   - path: examples/vqgan/train_vqgan.py
     profile: diffusers-vqgan
@@ -1022,7 +1021,7 @@ supported:
       - --max_train_steps 2
     timeout_minutes: 120
 
-  # SDXL 要求 width、height 均至少为 700，使用 CC12M 原始首分片。
+  # SDXL 要求宽高均至少为 700，仅读取 CC12M 原始首分片 data/00000.tar。
   # LCM LoRA 蒸馏（SDXL teacher + fp16-fix VAE，webdataset）。bf16：fp16 反向
   # aclnn 算子失败。全量 SDXL 版三张 unet 驻留 OOM，故用 LoRA 版。
   - path: examples/consistency_distillation/train_lcm_distill_lora_sdxl_wds.py
@@ -1069,7 +1068,7 @@ supported:
       - --train_text_encoder_ti
       - --use_dora
       - --max_train_steps 2
-    timeout_minutes: 90
+    timeout_minutes: 180
 
   # unconditional（ddpm_dummy + dummy_image_class_data）
   - path: examples/unconditional_image_generation/train_unconditional.py
@@ -1089,7 +1088,7 @@ supported:
       - --gradient_accumulation_steps 1
       - --ddpm_num_inference_steps 2
       - --mixed_precision fp16
-    timeout_minutes: 90
+    timeout_minutes: 180
 
   # VAE roundtrip（纯推理，复用 GLIGEN 的 512 × 512 图片）
   - path: examples/research_projects/vae/vae_roundtrip.py
@@ -1102,7 +1101,7 @@ supported:
     overlay_args:
       - --pretrained_model_name_or_path ${SD_VAE_PATH}
       - --input_image ${FIXTURE_DIR}/gligen/shapes/pair.png
-    timeout_minutes: 60
+    timeout_minutes: 180
 
 
   # LLaDA2 直接加载 WikiText 的 wikitext-2-raw-v1 目录，包含全部三个划分。
@@ -1120,10 +1119,10 @@ supported:
       - --output_dir ${CI_OUTPUT_DIR}
       - --max_train_steps 2
       - --gradient_accumulation_steps 1
-    timeout_minutes: 60
+    timeout_minutes: 180
 
   # aMUSED-256 LoRA 微调（README 的 Full finetuning + lora，--use_lora）。
-  # setup 预下载 m1guelpf/nouns，训练从本地快照读取图片和对应描述。
+  # setup 校验 m1guelpf/nouns，训练从本地快照读取图片和对应描述。
   # --report_to 只能 wandb（tensorboard 收不了它的 list 型参数），
   # 全局 WANDB_MODE=disabled 已让它离线。
   - path: examples/amused/train_amused.py
@@ -1144,7 +1143,7 @@ supported:
       - --max_train_steps 2
       - --output_dir ${CI_OUTPUT_DIR}
       - --use_lora
-    timeout_minutes: 60
+    timeout_minutes: 180
 
 unsupported:
   # ===== Flax/JAX 系列 =======================================================
