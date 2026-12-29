@@ -1,57 +1,28 @@
-# slime examples guard - project thin trigger.
-#
-# Calls the common engine .github/workflows/examples-template.yml; this
-# file only declares what varies per project: schedule, concurrency,
-# upstream repo, dispatch input forwarding, and matrix parallelism.
-# The guard loop (release-only monitor / manifest-check / run-example
-# matrix / validate-results / save-monitor-state) lives in the engine.
-# See .github/workflows/examples-template.yml for the engine contract.
-#
-# Run the selected THUDM/slime examples with the Ascend/slime-ascend
-# runtime installed by examples-guards/slime/scripts/setup_example.sh.
-
 name: slime-examples
 
-concurrency:
-  # Serialize schedule runs; cancel stale runs only within the same project PR.
-  # Each manual run gets its own group.
-  group: ${{ github.event_name == 'schedule' && 'slime-examples-schedule' || (github.event_name == 'pull_request' && format('slime-examples-pr-{0}', github.event.pull_request.number)) || format('manual-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 on:
-  # Daily at 02:00 Beijing time (UTC 18:00).
-  schedule:
-    - cron: '0 18 * * *'
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened]
     paths:
-      - 'examples-guards/slime/**'
-      - '.github/workflows/slime-examples.yml'
+      - examples-guards/slime/**
+      - .github/workflows/slime-examples.yml
   workflow_dispatch:
-    inputs:
-      target_ref:
-        description: Branch, tag, or SHA of THUDM/slime to test (empty resolves to upstream latest release)
-        required: false
-        default: ''
-        type: string
+  schedule:
+    - cron: '37 19 * * *'  # 03:37 Beijing time (UTC+8)
 
-# Engine jobs query the GitHub Job API (validate-results); called workflows
-# run with the caller's GITHUB_TOKEN permissions.
 permissions:
   actions: read
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  slime-examples:
+  run-examples:
     uses: ./.github/workflows/examples-template.yml
     with:
-      # Namespaces monitor-state cache keys, artifact names, and the
-      # scheduling paths under examples-guards/slime.
       project: slime
-      # Release signal + manifest-check tree come from the upstream repo;
-      # the Ascend fork is cloned and installed by setup_example.sh.
+      # Use the upstream release for examples. Setup installs the Ascend runtime separately.
       upstream_repo: THUDM/slime
-      target_ref: ${{ inputs.target_ref }}
-      # Run up to four examples when matching NPU runners are available.
       max_parallel: 4
