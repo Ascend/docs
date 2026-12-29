@@ -1,639 +1,426 @@
 #!/usr/bin/env bash
-# Prepare the CI environment for one supported ROLL example.
-# $1 is the manifest profile. Unknown profiles fail before any install.
-# The manifest uses a domestic CANN base image.  This script installs the
-# version-matched torch_npu / vLLM-Ascend stack following the v0.3.0
-# Ascend environment guide,
-# then installs ROLL itself from TARGET_ROOT (the upstream checkout under
-# test). ModelScope snapshots are private to the current CI job.
+# Prepare an isolated Ascend smoke run from the checked-out ROLL recipe.
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "usage: $0 <profile>" >&2
-  exit 2
-fi
-
-PROFILE="$1"
-export CI_OUTPUT_DIR="${CI_OUTPUT_DIR:-${GITHUB_WORKSPACE:?}/output}"
-mkdir -p "$CI_OUTPUT_DIR"
-export PIP_CONSTRAINT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/constraints-npu.txt"
-
-ASCEND_PIP_INDEX=https://repo.huaweicloud.com/ascend/repos/pypi
-FALLBACK_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
-HUAWEICLOUD_PIP_INDEX=https://repo.huaweicloud.com/repository/pypi/simple
-CLUSTER_PIP_HOST=cache-service.nginx-pypi-cache.svc.cluster.local
-export CLUSTER_PIP_INDEX="http://${CLUSTER_PIP_HOST}/pypi/simple"
-
-pip_ascend() {
-  python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
+redact() {
+  python -u -c '
+import os, re, sys
+secrets = [v for k, v in os.environ.items()
+           if len(v) >= 8 and re.search(r"(TOKEN|PASSWORD|SECRET|API_KEY|ACCESS_KEY)$", k, re.I)]
+for line in sys.stdin:
+    for value in secrets:
+        line = line.replace(value, "***")
+    line = re.sub(r"(https?://)[^/\s@]+@", r"\1***@", line)
+    line = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?***", line)
+    line = re.sub(r"(?i)(authorization[:=]\s*(?:bearer|basic)?\s*)\S+", r"\1***", line)
+    line = re.sub(r"""(?i)((?:api_key|access_key|password|token|secret)["\x27]?\s*[:=]\s*["\x27]?)[^"\x27\s,}]+""",
+                  r"\1***", line)
+    sys.stdout.write(line)
+'
 }
 
-select_pip_index() {
-  if python -c "
-import urllib.error
-import urllib.request
-try:
-    urllib.request.urlopen('${CLUSTER_PIP_INDEX}', timeout=3)
-except urllib.error.HTTPError:
-    pass
-" 2>/dev/null; then
-    export PIP_INDEX_URL="$CLUSTER_PIP_INDEX"
-    export PIP_TRUSTED_HOST="$CLUSTER_PIP_HOST"
-  else
-    export PIP_INDEX_URL="$FALLBACK_PIP_INDEX"
-    unset PIP_TRUSTED_HOST
-  fi
-  echo "pip index: $PIP_INDEX_URL"
-}
-
-# Vendor CANN/ATB env scripts assume a login shell and reference optional
-# variables (e.g. $ZSH_VERSION) without ${VAR:-} guards. Under this
-# project's `set -u` they die with "unbound variable"; relax strict mode
-# only while sourcing vendor code, then restore it.
-source_vendor_env() {
-  local vendor_file="$1"
-  if [[ ! -f "$vendor_file" ]]; then
-    echo "vendor env script not found, skipping: $vendor_file"
-    return 0
-  fi
-  set +eu
-  # shellcheck disable=SC1090
-  source "$vendor_file"
-  set -eu
-}
-
-# The engine no longer sources CANN for project jobs; bring it into this
-# step and persist the runtime variables that ROLL's system_envs does not
-# cover so the Run step inherits them.
-prepare_ascend_env() {
-  source_vendor_env /usr/local/Ascend/ascend-toolkit/set_env.sh
-  source_vendor_env /usr/local/Ascend/nnal/atb/set_env.sh
-  # Canonical ROLL NPU knobs (ascend_npu_env_config.md), tightened to smoke
-  # timeouts. VLLM_ASCEND_ENABLE_NZ stays off for vLLM stability.
-  export HCCL_NPU_SOCKET_PORT_RANGE="auto"
-  export HCCL_CONNECT_TIMEOUT="600"
-  export HCCL_EXEC_TIMEOUT="600"
-  export HCCL_DETERMINISTIC="false"
-  export HCCL_OP_EXPANSION_MODE="AIV"
-  export HCCL_WHITELIST_DISABLE="1"
-  export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
-  export TASK_QUEUE_ENABLE="2"
-  export COMBINED_ENABLE="1"
-  export VLLM_ASCEND_ENABLE_NZ="0"
-  export ACL_OP_COMPILER_CACHE_MODE="enable"
-  export ACL_OP_COMPILER_CACHE_DIR="/tmp/npu_cache"
-  export MODEL_DOWNLOAD_TYPE="MODELSCOPE"
-  export USE_MODELSCOPE="1"
-  for VAR in HCCL_NPU_SOCKET_PORT_RANGE HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT              HCCL_DETERMINISTIC HCCL_OP_EXPANSION_MODE HCCL_WHITELIST_DISABLE              PYTORCH_NPU_ALLOC_CONF TASK_QUEUE_ENABLE COMBINED_ENABLE              VLLM_ASCEND_ENABLE_NZ ACL_OP_COMPILER_CACHE_MODE              ACL_OP_COMPILER_CACHE_DIR MODEL_DOWNLOAD_TYPE USE_MODELSCOPE; do
-    echo "${VAR}=${!VAR}" >> "$GITHUB_ENV"
+source_cann() {
+  local file
+  for file in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+    if [[ -f "$file" ]]; then
+      # Vendor scripts read optional environment variables.
+      set +u
+      # shellcheck disable=SC1090
+      source "$file"
+      set -euo pipefail
+    fi
   done
 }
 
-ensure_roll_installed() {
-  local target_root="${TARGET_ROOT:?TARGET_ROOT is required}"
-  # Both the current main (pyproject.toml without a pip build-system and a
-  # legacy setup.py fallback) and older refs like v0.3.0 (setup.py only)
-  # install cleanly via setuptools; --no-build-isolation keeps the in-image
-  # setuptools path while --no-deps protects the pinned torch/npu stack.
-  echo "=> installing ROLL from ${target_root} (editable, no deps, no isolation)"
-  python -m pip install -q --no-deps --no-build-isolation -e "$target_root"
-  python - "$target_root" <<'PY'
-import os, sys, pathlib
-import roll
-target = pathlib.Path(sys.argv[1]).resolve()
-source = pathlib.Path(roll.__path__[0]).resolve()
-try:
-    source.relative_to(target)
-except ValueError:
-    raise SystemExit(
-        f"roll resolves to {source}, expected a path inside {target}; "
-        "a stale image install has taken precedence over TARGET_ROOT"
-    )
-print(f"roll import path ok: {source}")
-PY
+persist() {
+  local name
+  for name in "$@"; do
+    printf '%s=%s\n' "$name" "${!name}" >> "$GITHUB_ENV"
+  done
 }
 
-install_npu_vllm_dependencies() {
-  local requirements_file="$1"
-  # --no-deps wheel installs do not provide packaging. Bootstrap the parser
-  # in this interpreter before using it, even on a minimal CANN image.
-  python -m pip install -q "packaging==25.0"
-  python - <<'PY'
-from importlib.metadata import version
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-assert canonicalize_name(Requirement('torch_npu>=2.10').name) == 'torch-npu'
-print('vLLM metadata parser ready: packaging', version('packaging'))
-PY
-  # Read metadata without importing vLLM. Its PyPI wheel declares CUDA
-  # kernels and torch 2.11; Ascend uses its own pinned torch/kernel stack.
-  python - "$requirements_file" <<'PY'
-from importlib.metadata import requires
-from pathlib import Path
-import sys
-from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
-
-managed = {'torch', 'torch-npu', 'torchvision', 'torchaudio', 'triton',
-           'triton-ascend', 'vllm', 'transformers'}
-cuda_only = {'flashinfer-python', 'flashinfer-cubin', 'flash-attn',
-             'humming-kernels', 'quack-kernels', 'tokenspeed-mla',
-             'tilelang', 'fastsafetensors', 'helion'}
-selected = []
-for package in ('vllm', 'vllm-ascend'):
-    for value in requires(package) or []:
-        requirement = Requirement(value)
-        if requirement.marker and not requirement.marker.evaluate({'extra': ''}):
-            continue
-        name = canonicalize_name(requirement.name)
-        if name in managed or name in cuda_only or name.startswith('nvidia-'):
-            print(f'NPU recipe omits {package} dependency: {requirement}')
-            continue
-        if name == 'opencv-python-headless':
-            # Video inputs are not supported by this project's text recipes.
-            requirement = Requirement('opencv-python-headless==4.11.0.86')
-        elif name == 'mistral-common':
-            # The image extra pulls NumPy-2-only OpenCV. Text tokenizers remain.
-            requirement.extras.discard('image')
-        selected.append(str(requirement))
-selected += ['transformers==4.57.6', 'scipy==1.16.3',
-             'opencv-python-headless==4.11.0.86']
-Path(sys.argv[1]).write_text('\n'.join(sorted(set(selected))) + '\n', encoding='utf-8')
-print('NPU vLLM dependency recipe:', sys.argv[1])
-PY
-  python -m pip install -q -r "$requirements_file"
-}
-
-install_rollout_stack() {
-  local target_root="${TARGET_ROOT:?TARGET_ROOT is required}"
-  local requirements_file
-  # Keep the filtered file beside requirements_common.txt: pip resolves
-  # its relative references from the file location.
-  requirements_file="$target_root/.ci-requirements-common.txt"
-
-  echo "=> installing matched torch 2.10 / torch_npu 2.10 runtime"
-  python -m pip install -q \
-    "torch==2.10.0" "torchvision==0.25.0" "torchaudio==2.10.0" \
-    "numpy==1.26.4" "scipy==1.16.3"
-  pip_ascend -q --no-deps "torch-npu==2.10.0.post4"
-
-  echo "=> installing vLLM 0.23.0 / vLLM-Ascend 0.23.0rc1 from domestic indexes"
-  # Never resolve the CUDA dependency graph from these generic wheels.
-  # Install their non-CUDA dependencies explicitly using the Ascend recipe.
-  python -m pip install -q --no-deps --index-url "$HUAWEICLOUD_PIP_INDEX" \
-    "vllm==0.23.0" "vllm-ascend==0.23.0rc1"
-  install_npu_vllm_dependencies "$target_root/.ci-requirements-vllm-npu.txt"
-  python -m pip uninstall -y -q triton triton-ascend || true
-  python -m pip install -q --index-url "$HUAWEICLOUD_PIP_INDEX" \
-    "triton==3.5.0"
-  python -m pip install -q --no-deps --index-url "$ASCEND_PIP_INDEX" \
-    "triton-ascend==3.2.1"
-
-  # Generic vLLM metadata can select a CUDA torch build.  Restore the exact
-  # NPU pair after installing vLLM, exactly as the v0.3.0 Ascend guide
-  # requires.
-  python -m pip install -q \
-    "torch==2.10.0" "torchvision==0.25.0" "torchaudio==2.10.0"
-  pip_ascend -q --no-deps "torch-npu==2.10.0.post4"
-
-  echo "=> installing ROLL common + Sokoban dependencies"
-  # Text-only Sokoban rollout needs only requirements_common. Skip:
-  #   - requirements_vision.txt: pycocotools / qwen_vl_utils / decord /
-  #     rouge_score are video / detection-only; decord has no py3.12
-  #     aarch64 wheel.
-  #   - ./mcore_adapter / Megatron adapter: never exercises on the
-  #     FSDP2/vLLM rollout path.
-  grep -vE '^[[:space:]]*gem-llm' \
-    "$target_root/requirements_common.txt" \
-    | grep -vE '\./mcore_adapter|requirements_vision\.txt' \
-    > "$requirements_file"
-  (
-    cd "$target_root"
-    # A truncated index/wheel response can escape pip's own download retries.
-    for attempt in 1 2 3; do
-      echo "ROLL common dependency installation: attempt $attempt/3"
-      if python -m pip install --progress-bar off -r "$requirements_file"; then
-        exit 0
-      else
-        pip_status=$?
-      fi
-      if [[ "$attempt" == 3 ]]; then exit "$pip_status"; fi
-      sleep 5
-    done
-  )
-  # gem-llm metadata pulls an antlr runtime incompatible with Hydra's pin;
-  # v0.3.0 requirements pin antlr4-python3-runtime 4.9.x, which gem works
-  # with.
-  (cd "$target_root" && python -m pip install -q \
-    --ignore-requires-python --no-deps "gem-llm==0.0.4")
-  # gem-llm 0.0.4 hard-requires reasoning-gym==0.1.23, which
-  # --no-deps drops; the agentic env import chain breaks without it.
-  python -m pip install -q \
-    "numpy==1.26.4" "transformers==4.57.6" "tensorboard==2.20.0" \
-    "antlr4-python3-runtime==4.9.3" "modelscope==1.37.0" \
-    "reasoning-gym==0.1.23" "gym_sokoban" "gymnasium[toy-text]"
-
-  python - <<'PY'
-import tempfile
-from pathlib import Path
-
-import numpy, pandas, pyarrow, datasets, scipy
-from scipy.sparse import csr_matrix
-from scipy.optimize import linear_sum_assignment
-from datasets import Dataset, load_dataset
-print('data stack:', 'numpy', numpy.__version__, 'pandas', pandas.__version__,
-      'pyarrow', pyarrow.__version__, 'datasets', datasets.__version__,
-      'scipy', scipy.__version__)
-assert scipy.__version__ == '1.16.3'
-assert csr_matrix(numpy.eye(2)).sum() == 2
-rows, columns = linear_sum_assignment([[0, 1], [1, 0]])
-assert rows.tolist() == columns.tolist() == [0, 1]
-with tempfile.TemporaryDirectory(prefix='roll-data-probe-') as work:
-    path = Path(work) / 'train.parquet'
-    Dataset.from_list([{'text': 'ROLL NPU CI dependency probe'}]).to_parquet(str(path))
-    loaded = load_dataset('parquet', data_files={'train': str(path)}, split='train')
-    if loaded[0]['text'] != 'ROLL NPU CI dependency probe':
-        raise SystemExit('ROLL data stack Parquet round-trip failed')
-
-import torch, torch_npu, vllm, vllm_ascend, triton
-print("torch", torch.__version__)
-print("torch_npu", torch_npu.__version__)
-print("vllm", vllm.__version__)
-print("triton", triton.__version__)
-print("NPU available", torch.npu.is_available(), "count", torch.npu.device_count())
-from vllm.platforms import current_platform
-from vllm_ascend.platform import NPUPlatform
-if not isinstance(current_platform, NPUPlatform):
-    raise SystemExit(f'vLLM did not select Ascend NPU: {type(current_platform)}')
-from transformers import AutoModelForCausalLM, Trainer
-print('vLLM NPU platform and Transformers imports passed')
-PY
-  rm -f "$requirements_file"
-}
-
-ms_download_model() {
-  local model_id="${1:?model id required}"
-  local path_variable="${2:-ROLL_MODEL_PATH}"
-  local model_layout="${3:-transformers}"
-  if python -c "import modelscope" 2>/dev/null; then
-    echo "reusing image modelscope"
-  else
-    echo "=> installing modelscope"
-    python -m pip install -q "modelscope==1.37.0"
+prepare_job() {
+  : "${GITHUB_WORKSPACE:?}" "${GITHUB_ENV:?}" "${TARGET_ROOT:?}" "${EXAMPLES_ROOT:?}" "${EXAMPLE_PATH:?}"
+  source_cann
+  export ROLL_WORK ROLL_CARDS="$1" ROLL_PROFILE="$PROFILE" ROLL_EXAMPLE="$EXAMPLE_PATH"
+  ROLL_WORK=$(mktemp -d "$GITHUB_WORKSPACE/.example.XXXXXXXX")
+  if (( ROLL_CARDS == 1 )); then
+    # The smallest A3 runner has two devices. Keep the rollout single-card.
+    export ASCEND_RT_VISIBLE_DEVICES=0
+    persist ASCEND_RT_VISIBLE_DEVICES
   fi
-  echo "=> downloading ${model_id} from ModelScope"
-  MODEL_ID="$model_id" MODEL_PATH_VARIABLE="$path_variable" MODEL_LAYOUT="$model_layout" \
-    TQDM_MININTERVAL="${TQDM_MININTERVAL:-15}" MODELSCOPE_DOWNLOAD_PARALLELS=1 \
-    MODELSCOPE_ENABLE_DEFAULT_HASH_VALIDATION=true python - <<'PY'
-import json
-import os
-from pathlib import Path
-import tempfile
-import time
-from modelscope import snapshot_download
-from safetensors import safe_open
+  export PYTHONPATH="$TARGET_ROOT:$TARGET_ROOT/mcore_adapter/src${PYTHONPATH:+:$PYTHONPATH}"
+  export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+  # Look up the runner's shared snapshots read-only. All new files stay in this job.
+  export ROLL_HF_HUB="${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}}"
+  export ROLL_MS_HOME="${MODELSCOPE_CACHE:-${MS_CACHE_HOME:-$HOME/.cache/modelscope}}"
+  export HF_HOME="$ROLL_WORK/hf" HF_HUB_CACHE="$ROLL_WORK/hf/hub" HF_DATASETS_CACHE="$ROLL_WORK/datasets"
+  export HUGGINGFACE_HUB_CACHE="$HF_HUB_CACHE" MODELSCOPE_CACHE="$ROLL_WORK/ms" MS_CACHE_HOME="$ROLL_WORK/ms"
+  export XDG_CACHE_HOME="$ROLL_WORK/cache" RAY_TMPDIR="$ROLL_WORK" ROLL_LOG_DIR="$ROLL_WORK/logs"
+  export HCCL_NPU_SOCKET_PORT_RANGE=auto HCCL_CONNECT_TIMEOUT=600 HCCL_EXEC_TIMEOUT=600
+  export TASK_QUEUE_ENABLE=1 COMBINED_ENABLE=1
+  export ACL_OP_COMPILER_CACHE_MODE=enable ACL_OP_COMPILER_CACHE_DIR="$ROLL_WORK/ops"
+  persist ROLL_WORK ROLL_CARDS ROLL_PROFILE ROLL_EXAMPLE PYTHONPATH PYTHONNOUSERSITE \
+    PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED HF_HOME HF_HUB_CACHE HUGGINGFACE_HUB_CACHE \
+    HF_DATASETS_CACHE MODELSCOPE_CACHE MS_CACHE_HOME XDG_CACHE_HOME RAY_TMPDIR ROLL_LOG_DIR \
+    HCCL_NPU_SOCKET_PORT_RANGE HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT \
+    TASK_QUEUE_ENABLE COMBINED_ENABLE ACL_OP_COMPILER_CACHE_MODE ACL_OP_COMPILER_CACHE_DIR
+  cd "$ROLL_WORK"
+}
+
+prepare_runtime() {
+  python - "$@" <<'PY'
+import subprocess
+import sys
+from importlib.metadata import PackageNotFoundError, distribution, version
+
+from packaging.requirements import Requirement
 
 
-def validate_snapshot(local):
-    root = Path(local)
-    components = [root]
-    if os.environ['MODEL_LAYOUT'] == 'diffusers':
-        for name in ('model_index.json', 'tokenizer/tokenizer_config.json',
-                     'scheduler/scheduler_config.json'):
-            json.loads((root / name).read_text())
-        components = [root / name for name in ('transformer', 'text_encoder', 'vae')]
-    for component in components:
-        json.loads((component / 'config.json').read_text())
-        shards = sorted(component.glob('*.safetensors'))
-        for index in component.glob('*.safetensors.index.json'):
-            expected = set(json.loads(index.read_text())['weight_map'].values())
-            if not expected.issubset({shard.name for shard in shards}):
-                raise RuntimeError(f'model weight shards missing: {component}')
-        for shard in shards:
-            with safe_open(str(shard), framework='np') as weights:
-                if not list(weights.keys()):
-                    raise RuntimeError(f'empty model weights: {shard}')
-        if not shards and not list(component.glob('pytorch_model*.bin')):
-            raise RuntimeError(f'model weights missing: {component}')
-    print(f'validated model snapshot: {root}', flush=True)
-
-
-model_id = os.environ["MODEL_ID"]
-# Do not reuse or modify a potentially corrupt runner-wide snapshot. Ray
-# workers in this job can read this private directory during the run step.
-cache = tempfile.mkdtemp(prefix='roll-modelscope-', dir='/tmp')
-print('private ModelScope cache:', cache, flush=True)
-for attempt in range(3):
+def needs_install(spec):
+    req = Requirement(spec)
     try:
-        local = snapshot_download(model_id, cache_dir=cache,
-                                  enable_file_lock=True, max_workers=2)
-        validate_snapshot(local)
-        break
-    except Exception as exc:
-        print(f'{model_id} attempt {attempt + 1}/3 failed: {exc}', flush=True)
-        if attempt == 2:
-            raise
-        cache = tempfile.mkdtemp(prefix='roll-modelscope-retry-', dir='/tmp')
-        time.sleep(2 * (attempt + 1))
-path_variable = os.environ["MODEL_PATH_VARIABLE"]
-with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-    handle.write(f"{path_variable}={local}\n")
-print(f"{path_variable}={local}")
-PY
-}
+        dist = distribution(req.name)
+        # Exact pins select fresh installs. Keep compatible image versions within bounds.
+        if any(s.operator != "==" and not s.contains(dist.version) for s in req.specifier):
+            return True
+        # A base Ray or Gymnasium install can lack its dashboard or toy-text extras.
+        for extra in req.extras:
+            for dep in map(Requirement, dist.requires or ()):
+                if dep.marker and dep.marker.evaluate({"extra": extra}):
+                    version(dep.name)
+    except PackageNotFoundError:
+        return True
+    return False
 
-setup_wan_dmd() {
-  local work="${GITHUB_WORKSPACE:?}/.ci/roll-wan"
-  mkdir -p "$work"
-  # VeOmni v0.1.11 uses transformers.initialization (5.x). Only the Wan
-  # container changes that pin; all torch/NPU and data ABI constraints remain.
-  python - "$PIP_CONSTRAINT" "$work/constraints.txt" <<'PY'
-from pathlib import Path
-import sys
-text = Path(sys.argv[1]).read_text().replace('transformers==4.57.6', 'transformers==5.2.0')
-Path(sys.argv[2]).write_text(text, encoding='utf-8')
-PY
-  export PIP_CONSTRAINT="$work/constraints.txt"
-  python -m pip install -q 'torch==2.10.0' 'torchvision==0.25.0' 'torchaudio==2.10.0' \
-    'numpy==1.26.4' 'scipy==1.16.3' 'pyarrow==20.0.0' 'pandas==2.2.3'
-  pip_ascend -q --no-deps 'torch-npu==2.10.0.post4'
-  # Wan uses VeOmni rather than vLLM. Keep common orchestration libraries,
-  # replacing the text recipe's datasets/PEFT pins with the diffusion recipe.
-  grep -vE '^[[:space:]]*(gem-llm|datasets|peft)|\./mcore_adapter|requirements_vision\.txt' \
-    "${TARGET_ROOT:?}/requirements_common.txt" > "$work/common.txt"
-  python -m pip install -q -r "$work/common.txt"
-  python -m pip install -q 'transformers==5.2.0' 'peft==0.18.1' \
-    'diffusers==0.37.0' 'datasets==2.21.0' 'torchdata>=0.8,<1' \
-    'blobfile>=3' 'tiktoken>=0.9' 'einops>=0.8.1' 'packaging==25.0' psutil timm matplotlib ftfy \
-    'modelscope==1.37.0' 'sentencepiece' 'tensorboard==2.20.0' 'safetensors>=0.5'
-  python -m pip install -q --no-deps --no-build-isolation \
-    'veomni @ git+https://github.com/ByteDance-Seed/VeOmni.git@f90b3dc6fbb0ce693745223cc7a94064123dbf4d'
-  ensure_roll_installed
-  ms_download_model 'Wan-AI/Wan2.1-T2V-1.3B-Diffusers' ROLL_WAN_MODEL_PATH diffusers
-  python - "$work" <<'PY'
-import os
-from pathlib import Path
-import sys
-import numpy as np
-from datasets import Dataset
-from veomni.arguments import OpsImplementationConfig
-from veomni.models.auto import build_foundation_model
-from veomni.distributed.torch_parallelize import build_parallelize_model
-from roll.pipeline.diffusion.dmd.dmd_algorithm import latent_shape_from_vae_config
-from diffusers import AutoencoderKLWan
 
-work = Path(sys.argv[1])
-values = dict(line.split('=', 1) for line in
-              Path(os.environ['GITHUB_ENV']).read_text().splitlines()
-              if line.startswith('ROLL_WAN_MODEL_PATH='))
-vae_config = AutoencoderKLWan.load_config(values['ROLL_WAN_MODEL_PATH'], subfolder='vae')
-# Diffusers fills the native VAE defaults in its constructor/config.
-from types import SimpleNamespace
-vae_config.setdefault('scale_factor_spatial', 8)
-vae_config.setdefault('scale_factor_temporal', 4)
-shape = latent_shape_from_vae_config(batch_size=1, num_frames=5, height=64, width=64,
-                                   vae_config=SimpleNamespace(**vae_config))[1:]
-prompts = ['A red ball moves on a plain white background.',
-           'A blue cube slowly rotates on a table.'] * 4
-prompt_path = work / 'prompts.txt'
-prompt_path.write_text('\n'.join(prompts) + '\n', encoding='utf-8')
-gan_path = work / 'real_latents.parquet'
-rng = np.random.default_rng(42)
-Dataset.from_list([{'text': prompt, 'latent': rng.standard_normal(shape).astype('float32').tolist()}
-                   for prompt in prompts]).to_parquet(str(gan_path))
-with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
-    handle.write(f'ROLL_WAN_PROMPT_PATH={prompt_path}\nROLL_WAN_GAN_PATH={gan_path}\n')
-print('Wan DMD native dependencies ready; GAN latent shape:', shape)
-PY
-}
-
-# Only new profiles use these probes; existing 19 recipes and their assets stay unchanged.
-verify_ci_assets() {
-  ROLL_CI_PROFILE="$PROFILE" python - <<'PY'
-import json
-import os
-from pathlib import Path
-
-profile = os.environ['ROLL_CI_PROFILE']
-if profile == 'agentic_gem_env_npu':
-    import gem
-    cases = [
-        ('game:GuessTheNumber-v0', dict(min_number=1, max_number=3, max_turns=2)),
-        ('rg:letter_counting', dict(size=8, seed=42)),
-    ]
-    for env_id, kwargs in cases:
-        env = gem.make(env_id, **kwargs)
-        observation, info = env.reset(seed=42)
-        assert isinstance(observation, str) and observation
-        env.step(r'\boxed{1}')
-        print('GEM environment reset/step passed:', env_id)
-else:
-    from transformers import AutoTokenizer
-    # GITHUB_ENV exports are visible in the next step, not this setup process.
-    values = dict(line.split('=', 1) for line in
-                  Path(os.environ['GITHUB_ENV']).read_text(encoding='utf-8').splitlines()
-                  if line.startswith(('ROLL_MODEL_PATH=', 'ROLL_TEACHER_PATH=')))
-    tokenizer = AutoTokenizer.from_pretrained(values['ROLL_MODEL_PATH'], local_files_only=True)
-    fixture = Path(os.environ['FIXTURE_DIR']) / (
-        'ci_opsd_8.jsonl' if profile == 'opd_npu' else 'ci_supervised_8.jsonl')
-    rows = [json.loads(line) for line in fixture.read_text(encoding='utf-8').splitlines() if line.strip()]
-    assert len(rows) == 8
-    for row in rows:
-        question = row.get('instruction', row.get('prompt'))
-        answer = row.get('output', row.get('ground_truth'))
-        assert question and answer
-        ids = tokenizer.apply_chat_template(
-            [{'role': 'user', 'content': question}, {'role': 'assistant', 'content': answer}],
-            tokenize=True, add_generation_prompt=False)
-        assert 0 < len(ids) < 256, 'CI sample exceeds token budget'
-        if profile == 'dpo_npu':
-            assert row['chosen'] != row['rejected']
-    if profile in ('distill_npu', 'opd_npu'):
-        teacher = AutoTokenizer.from_pretrained(values['ROLL_TEACHER_PATH'], local_files_only=True)
-        assert tokenizer.get_vocab() == teacher.get_vocab(), 'Student/teacher token IDs must match'
-    print('CI fixture/tokenizer checks passed:', profile, len(rows), 'rows')
-PY
-}
-
-prepare_judge_dataset() {
-  python - <<'PY'
-import json
-import os
-from pathlib import Path
-
-source = Path(os.environ['FIXTURE_DIR']) / 'ci_math_8.jsonl'
-path = Path(os.environ['CI_OUTPUT_DIR']) / 'judge.jsonl'
-rows = [dict(json.loads(line), tag='RLVR') for line in source.read_text().splitlines()]
-path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
-    handle.write(f'ROLL_JUDGE_PATH={path}\n')
-PY
-}
-
-prepare_vlm_datasets() {
-  # Native image datasets shared by RLVR, offline distillation and Geo3K.
-  python - <<'PY'
-import os
-from pathlib import Path
-from datasets import Dataset
-from PIL import Image, ImageDraw
-
-work = Path(os.environ['GITHUB_WORKSPACE']) / '.ci/roll-vlm'
-work.mkdir(parents=True, exist_ok=True)
-rows = []
-for index, (left, right) in enumerate(((2, 3), (1, 4), (3, 4), (2, 6), (5, 1), (4, 4), (1, 2), (3, 6))):
-    path = work / f'problem-{index}.png'
-    image = Image.new('RGB', (112, 56), 'white')
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((4, 4, 48, 52), outline='black', width=2)
-    draw.rectangle((64, 4, 108, 52), outline='black', width=2)
-    draw.text((22, 20), str(left), fill='black')
-    draw.text((82, 20), str(right), fill='black')
-    image.save(path)
-    question = 'Add the two numbers shown in the image. Return the sum.'
-    answer = str(left + right)
-    rows.append({'images': [str(path)], 'image': [str(path)],
-                 'prompt': '<image>\n' + question, 'problem': question,
-                 'solution': answer, 'answer': answer, 'data_source': 'mm_math',
-                 'reward_model': {'ground_truth': answer}})
-path = work / 'train.parquet'
-Dataset.from_list(rows).to_parquet(str(path))
-with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
-    handle.write(f'ROLL_VLM_PATH={path}\n')
-print('VLM fixture:', path, len(rows), 'image problems')
-PY
-}
-
-prepare_gem_datasets() {
-  python - <<'PY'
-import json
-import os
-from pathlib import Path
-from datasets import Dataset
-
-math_path = (Path(os.environ['FIXTURE_DIR']) / 'ci_gem_math_8.jsonl').resolve()
-rows = [json.loads(line) for line in math_path.read_text(encoding='utf-8').splitlines() if line.strip()]
-qa_path = Path(os.environ['CI_OUTPUT_DIR']).resolve() / 'gem-qa'
-qa_path.mkdir(parents=True, exist_ok=True)
-qa_rows = [
-    {
-        'problem': f"Context: Student {index} solved task {index}. Task {index} asks: {row['problem']} "
-                   f"The answer to task {index} is {row['answer']}. "
-                   f"Question: What is the answer to the task solved by student {index}?",
-        'answer': str(row['answer']),
-    }
-    for index, row in enumerate(rows, 1)
+# The scheduler and model providers import these even for rollout-only jobs.
+required = [
+    "ray[default]", "hydra-core", "dacite", "codetiming", "more-itertools", "pybase64",
+    "tensordict>=0.10.0", "TransferQueue==0.1.6", "peft==0.12.0", "datasets==3.1.0",
+    "pyarrow<26", "opentelemetry-exporter-otlp", "modelscope-hub>=0.7.3",
+    *sys.argv[1:],
 ]
-Dataset.from_list(qa_rows).to_parquet(str(qa_path / 'train.parquet'))
-with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as handle:
-    handle.write(f'ROLL_GEM_MATH_PATH={math_path}\nROLL_GEM_QA_PATH={qa_path}\n')
-print(f'GEM datasets: math={math_path}, qa={qa_path}')
+missing = [spec for spec in required if needs_install(spec)]
+if missing:
+    # Preserve torch-npu's matching Torch build and the NumPy ABI used by PyArrow.
+    pins = [f"{name}=={version(name)}" for name in ("torch", "numpy")]
+    subprocess.check_call([
+        sys.executable, "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check",
+        "--progress-bar", "off", *pins, *missing,
+    ])
+
+for name in ("torch", "torch-npu", "ray", "transformers", "vllm", "vllm-ascend"):
+    try:
+        print(f"{name}=={version(name)}")
+    except PackageNotFoundError:
+        continue
 PY
+  # The official images ship an editable /workspace/ROLL. Bind this checkout instead.
+  python -m pip install --no-deps --no-build-isolation -e "$TARGET_ROOT"
 }
 
-check_npu_devices() {
-  local minimum="$1"
-  local devices
-  devices=$(python - <<'PY'
-import torch, torch_npu
-print(int(torch.npu.device_count()))
-PY
-)
-  echo "NPU available: $(python -c "import torch, torch_npu; print(torch.npu.is_available())"), devices: $devices"
-  if [[ "$devices" -lt "$minimum" ]]; then
-    echo "FATAL: profile $PROFILE needs at least $minimum NPUs, runner exposes $devices" >&2
-    exit 1
+enable_inference() {
+  export VLLM_ASCEND_ENABLE_NZ=0 VLLM_NO_USAGE_STATS=1
+  persist VLLM_ASCEND_ENABLE_NZ VLLM_NO_USAGE_STATS
+}
+
+prepare_agentic() {
+  enable_inference
+  prepare_runtime imageio gym gym-sokoban reasoning-gym==0.1.23 nltk==3.9.1 "$@"
+  # GEM 0.0.4 excludes Python 3.12 patch releases and requests a different
+  # ANTLR runtime from Hydra. Apply the exception to this package alone.
+  if ! python -m pip show gem-llm >/dev/null 2>&1; then
+    python -m pip install --no-deps --ignore-requires-python gem-llm==0.0.4
   fi
+  prepare_model Qwen/Qwen2.5-0.5B-Instruct qwen2
 }
 
-prepare_ascend_env
-select_pip_index
-export PYTHONNOUSERSITE=1
-if [[ "$PROFILE" == wan_dmd_npu ]]; then
-  setup_wan_dmd
-else
-  install_rollout_stack
-  ensure_roll_installed
-  case "$PROFILE" in
-    vlm_rlvr_npu|vlm_distill_npu|vlm_agentic_npu)
-      # The native MM collator's load_images imports qwen_vl_utils.fetch_image;
-      # the text recipe skips requirements_vision.txt, so install it for VLM.
-      python -m pip install -q qwen_vl_utils
-      ms_download_model "Qwen/Qwen2.5-VL-3B-Instruct"
-      ;;
-    *) ms_download_model "Qwen/Qwen2.5-0.5B-Instruct" ;;
-  esac
+prepare_model() {
+  python - "$1" "$2" <<'PY'
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+from modelscope_hub import CacheNotFound, resolve_cached_snapshot
+from safetensors import safe_open
+from tokenizers import Tokenizer
+
+repo, model_type = sys.argv[1:]
+target = Path("model")
+limit = 512_000_000
+
+
+def snapshots():
+    ms = Path(os.environ["ROLL_MS_HOME"])
+    for root in dict.fromkeys((ms, ms / "hub", Path.home() / ".cache/modelscope/hub")):
+        try:
+            yield resolve_cached_snapshot(repo, "model", cache_dir=root)
+        except (CacheNotFound, OSError):
+            continue
+    for root in dict.fromkeys((Path(os.environ["ROLL_HF_HUB"]), Path.home() / ".cache/huggingface/hub")):
+        try:
+            yield Path(snapshot_download(repo, cache_dir=root, local_files_only=True))
+        except (LocalEntryNotFoundError, OSError):
+            continue
+
+
+def validate(folder):
+    config = json.loads((folder / "config.json").read_text())
+    if config["model_type"] != model_type:
+        raise ValueError("unexpected model architecture")
+    json.loads((folder / "tokenizer_config.json").read_text())
+    Tokenizer.from_file(str(folder / "tokenizer.json"))
+    with safe_open(str(folder / "model.safetensors"), framework="np") as weights:
+        if "model.embed_tokens.weight" not in weights.keys():
+            raise ValueError("missing embeddings")
+
+
+def matches(path, entry):
+    if not path.is_file() or path.stat().st_size != entry.size:
+        return False
+    with path.open("rb") as stream:
+        if entry.lfs:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == entry.lfs.sha256
+        blob = hashlib.sha1(f"blob {entry.size}\0".encode(), usedforsecurity=False)
+        return hashlib.file_digest(stream, lambda: blob).hexdigest() == entry.blob_id
+
+
+partial = []
+for folder in dict.fromkeys(snapshots()):
+    try:
+        if folder.parent.name != "snapshots":
+            revision = (folder / ".mv").read_text().split(",")[0].removeprefix("Revision:").strip()
+            if revision not in ("main", "master") and len(revision) != 40:
+                raise ValueError("unversioned snapshot")
+        validate(folder)
+    except Exception as exc:
+        print(f"partial cache: {folder} ({type(exc).__name__})")
+        partial.append(folder)
+        continue
+    print(f"cache hit: {repo} at {folder}")
+    target.symlink_to(folder.resolve(), target_is_directory=True)
+    break
+else:
+    info = HfApi().model_info(repo, files_metadata=True, timeout=30)
+    files = {entry.rfilename: entry for entry in info.siblings}
+    target.mkdir()
+    missing = []
+    for name in ("config.json", "generation_config.json", "model.safetensors",
+                 "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
+        entry = files[name]
+        if not entry.size or entry.size < 0:
+            raise SystemExit(f"{repo}/{name}: unknown size")
+        cached = next((p / name for p in partial if matches(p / name, entry)), None)
+        if cached:
+            (target / name).symlink_to(cached.resolve())
+        else:
+            missing.append(name)
+    size = sum(files[name].size for name in missing)
+    print(f"{repo}@{info.sha}: missing {missing}, first download {size} bytes")
+    if size > limit:
+        raise SystemExit(f"preload {repo} on this runner ({size} > {limit} bytes)")
+    for name in missing:
+        hf_hub_download(repo, name, revision=info.sha, local_dir=target)
+        if not matches(target / name, files[name]):
+            raise SystemExit(f"checksum mismatch: {name}")
+    validate(target)
+PY
+}
+
+prepare_config() {
+  # Change only the job copy. Keep Hydra defaults, reward workers and data paths.
+  cp -R "$EXAMPLES_ROOT/examples" .
+  python - "$@" <<'PY'
+import argparse
+import os
+import shutil
+from pathlib import Path
+
+import yaml
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--steps", type=int, default=2)
+parser.add_argument("--actor", type=int, nargs="+")
+parser.add_argument("--infer", type=int, nargs="+")
+parser.add_argument("--critic", type=int)
+parser.add_argument("--reference", type=int)
+parser.add_argument("--judge", type=int)
+parser.add_argument("--train-batch", type=int, default=1)
+parser.add_argument("--rollout-batch", type=int)
+parser.add_argument("--partial", action="store_true")
+args = parser.parse_args()
+
+path = Path(os.environ["ROLL_EXAMPLE"])
+cards = int(os.environ["ROLL_CARDS"])
+cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+# Use exactly the training and validation files declared in this upstream YAML.
+source = Path(os.environ["EXAMPLES_ROOT"]).resolve()
+inputs = set()
+for role in ("actor_train", "validation"):
+    files = cfg.get(role, {}).get("data_args", {}).get("file_name", [])
+    inputs.update([files] if isinstance(files, str) else files)
+for name in sorted(inputs):
+    original = (source / name).resolve(strict=True)
+    original.relative_to(source / "data")
+    Path(name).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(original, name)
+    print(f"upstream data: {name}")
+
+model = str(Path.cwd() / "model")
+print(f"{path}: {cfg['pretrain']} -> {model} (functional test)")
+cfg.update(
+    num_gpus_per_node=cards,
+    max_steps=args.steps,
+    pretrain=model,
+    logging_dir="./logs",
+    output_dir="./output",
+    checkpoint_config={"type": "file_system", "output_dir": "./output/ckpt"},
+    track_with="stdout",
+    tracker_kwargs={},
+    transfer_backend={"backend_name": None},
+)
+if "reward_pretrain" in cfg:
+    cfg["reward_pretrain"] = model
+
+
+def train(role, devices):
+    worker = cfg[role]
+    worker["device_mapping"] = devices
+    if args.infer:
+        worker["infer_batch_size"] = 1
+    worker["training_args"].update(
+        per_device_train_batch_size=args.train_batch,
+        gradient_accumulation_steps=1,
+        warmup_steps=0,
+    )
+    # ROLL's Ascend guide uses FSDP2 in place of Megatron.
+    strategy = worker["strategy_args"]
+    if strategy["strategy_name"] == "megatron_train":
+        strategy.update(strategy_name="fsdp2_train", strategy_config={"reshard_after_forward": True})
+    strategy["strategy_config"]["fsdp_size"] = len(devices)
+
+
+def reference(device, batch_size=1):
+    cfg["reference"].update(
+        device_mapping=[device], infer_batch_size=batch_size,
+        strategy_args={"strategy_name": "hf_infer", "strategy_config": None},
+    )
+
+
+def inference(worker, devices):
+    worker["device_mapping"] = devices
+    worker["infer_batch_size"] = 1
+    worker["strategy_args"]["strategy_config"].update(load_format="auto", enforce_eager=True)
+
+
+if args.actor:
+    train("actor_train", args.actor)
+if args.critic is not None:
+    cfg["critic_warmup"] = 0
+    train("critic", [args.critic])
+if args.reference is not None:
+    reference(args.reference, batch_size=args.train_batch)
+if args.infer:
+    inference(cfg["actor_infer"], args.infer)
+if args.judge is not None:
+    inference(cfg["rewards"]["llm_judge"], [args.judge])
+if args.partial:
+    cfg["partial_gpu_mode"] = True
+if args.rollout_batch:
+    cfg["rollout_batch_size"] = args.rollout_batch
+if "math_rule" in cfg.get("rewards", {}):
+    cfg["rewards"]["math_rule"]["world_size"] = 1
+
+if "train_env_manager" in cfg:
+    cfg["render_save_dir"] = ""
+if "train_env_manager" in cfg and args.actor:
+    actor = cfg["actor_train"]["model_args"]
+    if actor.get("lora_target") == "all-linear":
+        actor["lora_target"] = cfg["actor_infer"]["model_args"]["lora_target"]
+
+    # Keep every original environment tag and the full group size.
+    for phase in ("train", "val"):
+        manager = cfg[f"{phase}_env_manager"]
+        per_tag = 2 if phase == "train" and manager["group_size"] == 1 else 1
+        groups = per_tag * len(manager["tags"])
+        count = groups * manager["group_size"]
+        manager.update(
+            num_env_groups=groups,
+            num_groups_partition=[per_tag] * len(manager["tags"]),
+            max_env_num_per_worker=count,
+        )
+        batch = "rollout_batch_size" if phase == "train" else "val_batch_size"
+        cfg[batch] = count
+
+path.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
+print(f"{path}: {cards} NPUs, max_steps={args.steps}")
+PY
+}
+
+# Every training recipe validates both Sokoban and FrozenLake. HF Reference
+# imports TRL in its state load/offload path, including runs without a critic.
+prepare_agentic_training() {
+  prepare_job "$1"
+  prepare_agentic 'gymnasium[toy-text]' trl==0.9.6
+  shift
+  prepare_config --actor 0 "$@"
+}
+
+prepare_rlvr() {
+  prepare_job 4
+  enable_inference
+  # rewards/__init__.py imports the math, Geo3K and IFEval workers together.
+  prepare_runtime imageio trl==0.9.6 math-verify mathruler nltk \
+    latex2sympy2_extended==1.10.1 pylatexenc==2.10.0 antlr4-python3-runtime==4.9.3
+  prepare_model Qwen/Qwen2.5-0.5B-Instruct qwen2
+  prepare_config --rollout-batch 2 "$@"
+}
+
+setup_sokoban_rollout() {
+  prepare_job 1
+  prepare_agentic
+  prepare_config --steps 1 --infer 0 --rollout-batch 1
+}
+
+setup_sokoban_grpo() {          prepare_agentic_training 2 --infer 1 --reference 0; }
+setup_frozenlake_grpo() {       prepare_agentic_training 2 --infer 1 --reference 0; }
+setup_frozenlake_topr() {       prepare_agentic_training 2 --infer 1 --reference 0; }
+setup_frozenlake_topr_is() {    prepare_agentic_training 2 --infer 1 --reference 0; }
+setup_sokoban_lora() {          prepare_agentic_training 2 --infer 1 --reference 0; }
+setup_sokoban_dynamic() {       prepare_agentic_training 2 --infer 1 --reference 0; }
+setup_sokoban_ppo() {           prepare_agentic_training 2 --infer 1 --reference 0 --critic 0; }
+setup_sokoban_sao() {           prepare_agentic_training 2 --infer 1 --reference 0 --critic 0; }
+setup_frozenlake_async() {      prepare_agentic_training 2 --infer 1 --reference 0 --steps 3; }
+setup_sokoban_ppo_async() {     prepare_agentic_training 4 --infer 2 --reference 3 --critic 1 --steps 3; }
+setup_sokoban_sao_async() {     prepare_agentic_training 4 --infer 2 --reference 3 --critic 1 --steps 3; }
+setup_frozenlake_partial() {    prepare_agentic_training 2 --infer 0 1 --reference 0 --steps 3 --partial; }
+
+setup_dpo() {
+  prepare_job 2
+  prepare_runtime trl==0.9.6
+  prepare_model Qwen/Qwen2.5-0.5B-Instruct qwen2
+  prepare_config --steps 3 --actor 0 --reference 1 --train-batch 2
+}
+
+setup_math_ppo()     { prepare_rlvr --actor 0 --critic 1 --infer 2 --reference 3; }
+setup_llm_judge()    { prepare_rlvr --actor 0 --infer 1 --reference 2 --judge 3; }
+setup_rollout_dump() { prepare_rlvr --actor 0 1 --infer 2 --reference 3; }
+
+prepare_example() {
+  local PROFILE=${1:?missing ROLL profile}
+  declare -F "setup_$PROFILE" >/dev/null || {
+    echo "Unknown ROLL profile: $PROFILE" >&2
+    return 2
+  }
+  "setup_$PROFILE"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  prepare_example "$@" > >(redact) 2>&1
+  wait
 fi
-
-case "$PROFILE" in
-  agentic_rollout_npu)
-    echo "profile: agentic_rollout_npu (1 NPU: vLLM rollouts only)"
-    check_npu_devices 1
-    export ASCEND_RT_VISIBLE_DEVICES="0"
-    ;;
-  agentic_train_npu|opsd_lora_npu)
-    echo "profile: agentic_train_npu (2 NPUs: FSDP2 train + vLLM rollout)"
-    check_npu_devices 2
-    export ASCEND_RT_VISIBLE_DEVICES="0,1"
-    ;;
-  agentic_async_npu|rlvr_judge_npu|vlm_rlvr_npu|vlm_distill_npu|vlm_agentic_npu|wan_dmd_npu)
-    echo "profile: $PROFILE (4 NPUs)"
-    check_npu_devices 4
-    export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3"
-    case "$PROFILE" in
-      rlvr_judge_npu) prepare_judge_dataset ;;
-      vlm_rlvr_npu|vlm_distill_npu|vlm_agentic_npu) prepare_vlm_datasets ;;
-    esac
-    ;;
-  agentic_gem_env_npu)
-    echo "profile: agentic_gem_env_npu (2 NPUs: native GEM env + FSDP2/vLLM)"
-    check_npu_devices 2
-    export ASCEND_RT_VISIBLE_DEVICES="0,1"
-    case "${EXAMPLE_PATH:-}" in
-      examples/qwen3_agentic_gem/gem_math_*) prepare_gem_datasets ;;
-      *) verify_ci_assets ;;
-    esac
-    ;;
-  sft_npu)
-    echo "profile: sft_npu (1 NPU: FSDP2 supervised training)"
-    check_npu_devices 1
-    export ASCEND_RT_VISIBLE_DEVICES="0"
-    verify_ci_assets
-    ;;
-  dpo_npu)
-    echo "profile: dpo_npu (2 NPUs: FSDP2 actor + HF reference)"
-    check_npu_devices 2
-    export ASCEND_RT_VISIBLE_DEVICES="0,1"
-    verify_ci_assets
-    ;;
-  distill_npu)
-    echo "profile: distill_npu (2 NPUs: FSDP2 student + HF teacher, Ray logits transfer)"
-    check_npu_devices 2
-    export ASCEND_RT_VISIBLE_DEVICES="0,1"
-    ms_download_model "Qwen/Qwen2.5-1.5B-Instruct" ROLL_TEACHER_PATH
-    verify_ci_assets
-    ;;
-  opd_npu)
-    echo "profile: opd_npu (4 NPUs: student train/rollout + independent teacher)"
-    check_npu_devices 4
-    export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3"
-    ms_download_model "Qwen/Qwen2.5-1.5B-Instruct" ROLL_TEACHER_PATH
-    if [[ "${EXAMPLE_PATH:-}" == examples/distill/on_policy/llm/multi_teacher_onpolicy_distill_config.yaml ]]; then
-      echo "ROLL_MULTITEACHER_PATH=$(realpath "$FIXTURE_DIR/ci_multiteacher_8.jsonl")" >> "$GITHUB_ENV"
-    fi
-    verify_ci_assets
-    ;;
-  rlvr_npu)
-    echo "profile: rlvr_npu (4 NPUs: FSDP2 train x2 + vLLM + reference)"
-    check_npu_devices 4
-    export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3"
-    ;;
-  *)
-    echo "FATAL: unknown profile '$PROFILE'" >&2
-    exit 2
-    ;;
-esac
-
-echo "ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES}" >> "$GITHUB_ENV"
-
-echo "setup complete for profile $PROFILE"

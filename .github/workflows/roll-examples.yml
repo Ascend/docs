@@ -3,7 +3,7 @@
 # Calls the common engine .github/workflows/examples-template.yml;
 # this file only declares what varies per project: schedule,
 # concurrency, upstream repo, dispatch input forwarding, and matrix
-# parallelism. The guard loop (release-only monitor / manifest-check /
+# parallelism. The guard loop (upstream monitor / manifest-check /
 # run-example matrix / validate-results / save-monitor-state) lives in the
 # engine. See .github/workflows/examples-template.yml for the engine contract.
 
@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
-  # Release-only guarding: monitor the latest upstream release and rerun
-  # only when the release tag moves or the previous scheduled run failed.
+  # Monitor the latest release, or main HEAD when ROLL has no release.
+  # Retry a failed scheduled run even if the upstream revision has not changed.
   # Daily at 02:00 Beijing time (UTC 18:00).
   schedule:
     - cron: '0 18 * * *'
@@ -30,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       target_ref:
-        description: Branch, tag, or SHA to test (empty = latest upstream release; falls back to main on API failure)
+        description: Branch, tag, or SHA to test (empty = latest release, with main as fallback)
         required: false
         default: ''
         type: string
