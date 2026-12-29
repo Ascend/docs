@@ -13,6 +13,16 @@ TARGET_ROOT="${TARGET_ROOT:?TARGET_ROOT is required}"
 LAUNCH_PATH="$TARGET_ROOT/$EXAMPLE_REL"
 [[ -f "$LAUNCH_PATH" ]] || { echo "no such example: $LAUNCH_PATH" >&2; exit 2; }
 
+# All model and dataset paths must already be local when workers start.
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+[[ -d "${AREAL_MODEL_PATH:-}" ]] || { echo "Missing local AREAL_MODEL_PATH" >&2; exit 2; }
+if [[ "$EXAMPLE_REL" == "examples/math/gsm8k_sft.py" ]]; then
+  [[ -n "${AREAL_GSM8K_PATH:-}" && -d "$AREAL_GSM8K_PATH/main" ]] || {
+    echo "Missing local AREAL_GSM8K_PATH" >&2
+    exit 2
+  }
+fi
+
 if command -v python3 >/dev/null 2>&1; then
   PYTHON=python3
 else
@@ -209,9 +219,10 @@ case "$EXAMPLE_REL" in
     # Rollout-only online example: online_rollout.py starts the gateway then
     # BLOCKS in rollout_batch(data=None) waiting for EXTERNAL traffic. We
     # supply that traffic ourselves over HTTP (start_session ->
-    # chat/completions -> set_reward -> refresh) - pure client calls, no
+    # chat/completions -> set_reward) - pure client calls, no
     # source patch - until it has collected batch_size trajectories and
-    # prints "Rollout complete". (batch_size is pinned to 1 via the overlay.)
+    # prints "Rollout complete". (train_dataset.batch_size is pinned to 2 via
+    # the overlay, so the loop below drives 2 session rounds = 2 trajectories.)
     ROLLOUT_LOG="$PWD/online_rollout.log"
     OR_ADMIN_KEY="sk-test123456"
 
@@ -230,27 +241,31 @@ case "$EXAMPLE_REL" in
 
     # v2 session shape: request {"task_id","group_size"}; response
     # {"group_id","sessions":[{"session_id","session_api_key"}]}.
-    SESS_KEY=""
-    for attempt in $(seq 1 24); do
-      BODY=$(http_post "$GW" rl/start_session "$OR_ADMIN_KEY" '{"task_id":"ci-online-rollout","group_size":1}' 60)
-      SESS_KEY=$(printf '%s' "$BODY" | json_pick '["sessions"][0]["session_api_key"]')
-      [[ -n "$SESS_KEY" ]] && break
-      echo "[session attempt $attempt] no session yet"
-      sleep 5
+    # 2 rounds -> 2 trajectories (train_dataset.batch_size=2 in the overlay).
+    for round in 1 2; do
+      echo "=== session round $round ==="
+      SESS_KEY=""
+      for attempt in $(seq 1 24); do
+        BODY=$(http_post "$GW" rl/start_session "$OR_ADMIN_KEY" "{\"task_id\":\"ci-online-rollout-${round}\",\"group_size\":1}" 60)
+        SESS_KEY=$(printf '%s' "$BODY" | json_pick '["sessions"][0]["session_api_key"]')
+        [[ -n "$SESS_KEY" ]] && break
+        echo "[session attempt $attempt] no session yet"
+        sleep 5
+      done
+      [[ -n "$SESS_KEY" ]] || { echo "start_session never returned a key"; tail -n 40 "$ROLLOUT_LOG"; exit 1; }
+      echo "session: $SESS_KEY"
+
+      CHAT_BODY='{"model":"default","messages":[{"role":"user","content":"What is 12 * 15 + 3?"}],"max_tokens":256}'
+      CHAT=$(http_post "$GW" chat/completions "$SESS_KEY" "$CHAT_BODY" 600)
+      [[ -n "$CHAT" ]] || { echo "chat/completions failed"; tail -n 40 "$ROLLOUT_LOG"; exit 1; }
+      echo "chat completion: $(printf '%s' "$CHAT" | cut -c1-160)"
+
+      # Marking the reward makes the data proxy report the trajectory ready; the
+      # online workflow then picks it up and exports it (no v1-style refresh).
+      REWARD=$(http_post "$GW" rl/set_reward "$SESS_KEY" '{"interaction_id":null,"reward":1.0}' 60)
+      [[ -n "$REWARD" ]] || { echo "set_reward failed"; tail -n 40 "$ROLLOUT_LOG"; exit 1; }
+      echo "reward applied: $REWARD"
     done
-    [[ -n "$SESS_KEY" ]] || { echo "start_session never returned a key"; tail -n 40 "$ROLLOUT_LOG"; exit 1; }
-    echo "session: $SESS_KEY"
-
-    CHAT_BODY='{"model":"default","messages":[{"role":"user","content":"What is 12 * 15 + 3?"}],"max_tokens":256}'
-    CHAT=$(http_post "$GW" chat/completions "$SESS_KEY" "$CHAT_BODY" 600)
-    [[ -n "$CHAT" ]] || { echo "chat/completions failed"; tail -n 40 "$ROLLOUT_LOG"; exit 1; }
-    echo "chat completion: $(printf '%s' "$CHAT" | cut -c1-160)"
-
-    # Marking the reward makes the data proxy report the trajectory ready; the
-    # online workflow then picks it up and exports it (no v1-style refresh).
-    REWARD=$(http_post "$GW" rl/set_reward "$SESS_KEY" '{"interaction_id":null,"reward":1.0}' 60)
-    [[ -n "$REWARD" ]] || { echo "set_reward failed"; tail -n 40 "$ROLLOUT_LOG"; exit 1; }
-    echo "reward applied: $REWARD"
 
     # online_rollout.py should now print "Rollout complete" and exit 0.
     wait_bounded "$ROLLOUT_PID" 600 "$ROLLOUT_LOG" 'Rollout complete'
@@ -304,7 +319,7 @@ case "$EXAMPLE_REL" in
       grep 'Rollout complete' "$TR_LOG" | tail -1
       grep 'avg_reward' "$TR_LOG" | tail -3 || true
     else
-      run_rc=${tr_rc:-1}
+      run_rc=$((tr_rc == 0 ? 1 : tr_rc))
       echo "tau2_rollout failed (rc=$tr_rc, or no 'Rollout complete'); tail of $TR_LOG:"
       tail -n 120 "$TR_LOG"
     fi
