@@ -18,12 +18,14 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from datasets import load_dataset
+from datasets import load_dataset, load_dataset_builder
+from datasets.naming import camelcase_to_snakecase
 from huggingface_hub import snapshot_download, try_to_load_from_cache
 from modelscope.hub import file_download as ms_file_download
 from modelscope.hub.snapshot_download import (
@@ -74,12 +76,20 @@ def repo_dir(repo_id: str, dataset: bool = False) -> Path:
     return HUB_ROOT / f"{kind}--{repo_id.replace('/', '--')}"
 
 
-def snapshot_path(repo_id: str, dataset: bool = False) -> Path | None:
-    refs = repo_dir(repo_id, dataset) / "refs" / "main"
-    if not refs.is_file():
+def has_unfinished_blobs(root: Path) -> bool:
+    if any(root.rglob("*.incomplete")):
+        return True
+    blobs = root / "blobs"
+    return blobs.is_dir() and any(blobs.glob("sha256--*"))
+
+
+def snapshot_path(repo_id: str) -> Path | None:
+    root = repo_dir(repo_id)
+    refs = root / "refs" / "main"
+    if not refs.is_file() or has_unfinished_blobs(root):
         return None
     # huggingface_hub does not strip this string. A trailing newline misses.
-    snap = repo_dir(repo_id, dataset) / "snapshots" / refs.read_text()
+    snap = root / "snapshots" / refs.read_text()
     if not snap.is_dir():
         return None
     return snap
@@ -151,6 +161,8 @@ def model_ready(model_id: str) -> bool:
 def drop_weightless(model_id: str) -> None:
     """Remove snapshots that have no weights, and a refs/main that points at one."""
     root = repo_dir(model_id)
+    if has_unfinished_blobs(root):
+        return
     snapshots = root / "snapshots"
     if snapshots.is_dir():
         for snap in list(snapshots.iterdir()):
@@ -406,28 +418,159 @@ def fetch_from(origin: str, model_id: str, download) -> None:
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def call_load(dataset_id: str, name: str | None, split: str | None, offline: bool) -> None:
-    saved = os.environ.get("HF_HUB_OFFLINE")
-    if offline:
-        # Hub offline only. HF_DATASETS_OFFLINE would skip the planted
-        # snapshot and look for an arrow cache that does not exist yet.
-        os.environ["HF_HUB_OFFLINE"] = "1"
-    try:
-        args = [dataset_id]
+def datasets_cache_root() -> Path:
+    configured = os.environ.get("HF_DATASETS_CACHE")
+    if configured:
+        return Path(configured).expanduser()
+    return HUB_ROOT.parent / "datasets"
+
+
+def dataset_data_files(snap: Path) -> list[Path]:
+    ignored = SKIP_NAMES | {".gitattributes", "README.md", "dataset_infos.json"}
+    found: list[Path] = []
+    for item in snap.rglob("*"):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(snap)
+        if rel.parts[0] in SKIP_DIRS or item.name in ignored:
+            continue
+        found.append(item)
+    return found
+
+
+def dataset_snapshot_path(dataset_id: str) -> Path | None:
+    root = repo_dir(dataset_id, dataset=True)
+    if not root.is_dir() or has_unfinished_blobs(root):
+        return None
+    candidates: list[Path] = []
+    refs = root / "refs" / "main"
+    if refs.is_file():
+        rev = refs.read_text(encoding="utf-8").strip()
+        if rev:
+            candidates.append(root / "snapshots" / rev)
+    snapshots = root / "snapshots"
+    if snapshots.is_dir():
+        for entry in sorted(
+            (path for path in snapshots.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        ):
+            if entry not in candidates:
+                candidates.append(entry)
+    for snap in candidates:
+        if snap.is_dir() and dataset_data_files(snap):
+            return snap
+    return None
+
+
+def publish_arrow_tree(built: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    commit_marker = built / "dataset_info.json"
+    for item in sorted(built.iterdir()):
+        if item.is_file() and item != commit_marker:
+            os.replace(item, dest / item.name)
+    if commit_marker.is_file():
+        os.replace(commit_marker, dest / commit_marker.name)
+
+
+def dataset_cache_subdir(dataset_id: str) -> tuple[str, str, str]:
+    if "/" in dataset_id:
+        namespace, raw_name = dataset_id.split("/", 1)
+        snake_name = camelcase_to_snakecase(raw_name)
+        return raw_name, snake_name, f"{namespace}___{snake_name}"
+    snake_name = camelcase_to_snakecase(dataset_id)
+    return dataset_id, snake_name, snake_name
+
+
+def materialize_dataset_arrow(
+    snap: Path, dataset_id: str, name: str | None
+) -> Path:
+    raw_name, snake_name, cache_subdir = dataset_cache_subdir(dataset_id)
+    cache_root = datasets_cache_root()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        dir=cache_root, prefix=".guard-arrow-"
+    ) as stage_dir:
+        stage = Path(stage_dir)
+        link = stage / raw_name
+        link.symlink_to(snap)
+        tmp_cache = stage / "cache"
+        kwargs: dict[str, str] = {"cache_dir": str(tmp_cache)}
         if name:
-            args.append(name)
-        kwargs = {"split": split} if split else {}
-        load_dataset(*args, **kwargs)
-    finally:
-        if saved is None:
-            os.environ.pop("HF_HUB_OFFLINE", None)
-        else:
-            os.environ["HF_HUB_OFFLINE"] = saved
+            kwargs["name"] = name
+        builder = load_dataset_builder(str(link), **kwargs)
+        builder.download_and_prepare()
+        built = Path(builder.cache_dir)
+        rel = built.relative_to(tmp_cache / snake_name)
+        dest = cache_root / cache_subdir / rel
+        publish_arrow_tree(built, dest)
+    return dest
+
+
+def offline_dataset_ready(
+    dataset_id: str, name: str | None, split: str | None
+) -> bool:
+    env = dict(os.environ, HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            __file__,
+            "--check-offline-dataset",
+            dataset_id,
+            name or "",
+            split or "",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def call_load_online(
+    dataset_id: str, name: str | None, split: str | None
+) -> None:
+    args = [dataset_id]
+    if name:
+        args.append(name)
+    kwargs = {"split": split} if split else {}
+    load_dataset(*args, **kwargs)
+
+
+def ensure_arrow_from_snapshot(
+    snap: Path, dataset_id: str, name: str | None, split: str | None
+) -> None:
+    arrow_dir = materialize_dataset_arrow(snap, dataset_id, name)
+    if not offline_dataset_ready(dataset_id, name, split):
+        raise RuntimeError(
+            f"offline load failed for {dataset_id} after building {arrow_dir}"
+        )
 
 
 def prefetch_dataset(dataset_id: str, name: str | None, split: str | None) -> None:
+    if offline_dataset_ready(dataset_id, name, split):
+        print(
+            f"cache hit dataset {dataset_id} {name or '-'} {split or '<all>'}",
+            flush=True,
+        )
+        return
+    snap = dataset_snapshot_path(dataset_id)
+    if snap is not None:
+        try:
+            ensure_arrow_from_snapshot(snap, dataset_id, name, split)
+            print(
+                f"materialized cached dataset {dataset_id} -> {snap}",
+                flush=True,
+            )
+            return
+        except Exception as exc:
+            print(
+                f"cached snapshot unusable for {dataset_id} at {snap} ({exc}); redownloading",
+                flush=True,
+            )
     try:
-        call_load(dataset_id, name, split, offline=False)
+        call_load_online(dataset_id, name, split)
     except Exception as exc:
         print(
             f"huggingface dataset failed for {dataset_id} ({exc}); trying modelscope",
@@ -451,7 +594,7 @@ def plant_dataset(dataset_id: str, name: str | None, split: str | None) -> None:
         snap = publish(src, dataset_id, "modelscope", dataset=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    call_load(dataset_id, name, split, offline=True)
+    ensure_arrow_from_snapshot(snap, dataset_id, name, split)
     print(f"planted dataset {dataset_id} -> {snap}", flush=True)
 
 
@@ -607,6 +750,18 @@ def prefetch_example(path: Path, dry_run: bool) -> None:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 4 and argv[0] == "--check-offline-dataset":
+        args = [argv[1]]
+        if argv[2]:
+            args.append(argv[2])
+        kwargs = {"split": argv[3]} if argv[3] else {}
+        dataset = load_dataset(*args, **kwargs)
+        rows = (
+            sum(len(part) for part in dataset.values())
+            if isinstance(dataset, dict)
+            else len(dataset)
+        )
+        return 0 if rows > 0 else 1
     if not argv or argv[0] in {"-h", "--help"}:
         print("usage: prefetch_example_assets.py <example.py> [--dry-run]", file=sys.stderr)
         return 2
