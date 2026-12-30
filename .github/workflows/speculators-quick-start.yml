@@ -1,13 +1,9 @@
 # speculators quick start guard - project thin trigger.
 #
-# Calls the common engine .github/workflows/quick-start-template.yml;
-# this file only declares what varies per project: schedule,
-# concurrency, runner, container image + options, upstream repo,
-# monitored doc, and the test entry command. The guard loop, cache
-# I/O, state relay and publishing all live in the engine.
+# Run the Quick Start on A2 and A3 and merge the per-machine results.
 #
-# No device mounts: the self-hosted NPU runner (`linux-aarch64-a2-1`)
-# auto-passes `/dev/davinci*` into the container via the cluster
+# No device mounts: the self-hosted NPU runners
+# auto-pass `/dev/davinci*` into the container via the cluster
 # device-plugin, so container_options stays empty. Same convention as
 # accelerate / peft / timm / torchtune / xtuner / specforge.
 #
@@ -49,18 +45,17 @@ on:
     paths:
       - 'sources/speculators/**'
       - 'tests/speculators/**'
+      - '.github/workflows/speculators-quick-start.yml'
 
 permissions:
   contents: read
 
 jobs:
-  speculators-quick-start:
+  qs-a2:
     uses: ./.github/workflows/quick-start-template.yml
     with:
-      # Namespaces cache keys (monitor-state-speculators-*), artifacts
-      # (speculators-quick-start-<run_id>) and the test working dir
-      # (tests/speculators in the repo root; engine sets cwd to repo root).
       project: speculators
+      machine_type: a2
       # Self-hosted single-card NPU runner for the test job only; the
       # engine pins the cache I/O jobs (restore-cache /
       # publish-and-persist) to GitHub-hosted ubuntu-latest.
@@ -116,3 +111,33 @@ jobs:
       # engine. All project env prep and installs live in the test
       # subclass's prepare_environment hook.
       test_command: python -m unittest tests.speculators.test_quick_start_ascend -v 2>&1
+
+  qs-a3:
+    uses: ./.github/workflows/quick-start-template.yml
+    with:
+      project: speculators
+      machine_type: a3
+      test_runner: '["linux-aarch64-a3-800i-ascend-docs-fed-2"]'
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:v0.23.0-a3
+      container_options: ''
+      timeout_minutes: 240
+      upstream_repo: vllm-project/speculators
+      fixed_ref: main
+      doc_url: 'https://raw.githubusercontent.com/Ascend/docs/{0}/sources/speculators/quick_start.md'
+      doc_path: https://github.com/Ascend/docs/blob/main/sources/speculators/quick_start.md
+      # verify-vllm-stack expects npu_count: 1 on the two-device A3 runner.
+      test_command: ASCEND_RT_VISIBLE_DEVICES=0 python -m unittest tests.speculators.test_quick_start_ascend -v 2>&1
+
+  merge:
+    needs: [qs-a2, qs-a3]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (provides the merge action)
+        uses: actions/checkout@v6
+      - name: Merge per-machine results into one artifact
+        uses: ./.github/actions/merge-quick-start-results
+        with:
+          project: speculators
+          result_a2: ${{ needs.qs-a2.outputs.result_json }}
+          result_a3: ${{ needs.qs-a3.outputs.result_json }}
