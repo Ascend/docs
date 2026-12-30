@@ -46,10 +46,6 @@ fi
 # Shared helpers: mirror pip installs and shallow clones - one place
 # for the mirror URLs.
 # -------------------------------------------------------
-pip_tuna() {
-  uv pip install --system --index-url https://pypi.tuna.tsinghua.edu.cn/simple "$@"
-}
-
 pip_aliyun() {
   uv pip install --system --index-url https://mirrors.aliyun.com/pypi/simple "$@"
 }
@@ -158,7 +154,7 @@ if [[ "$TAU2_PREP" == 1 ]]; then
   TAU2_DIR="$GITHUB_WORKSPACE/areal_tau2/tau2-bench"
   shallow_clone https://github.com/dhh1995/tau2-bench.git dhh/async-and-custom-completion "$TAU2_DIR"
   [[ -d "$TAU2_DIR/data" ]] || { echo "tau2-bench data/ not found in fork" >&2; exit 2; }
-  pip_tuna "$TAU2_DIR"
+  pip_aliyun "$TAU2_DIR"
   echo "TAU2_DATA_DIR=$TAU2_DIR/data" >> "$GITHUB_ENV"
   echo "tau2-bench fork installed; TAU2_DATA_DIR=$TAU2_DIR/data"
 fi
