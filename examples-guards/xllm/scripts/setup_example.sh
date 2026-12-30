@@ -11,17 +11,66 @@ fi
 PROFILE="$1"
 
 ASCEND_PIP_INDEX=https://repo.huaweicloud.com/ascend/repos/pypi
-FALLBACK_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+CLUSTER_PIP_INDEX=http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple
+HUAWEICLOUD_PIP_INDEX=https://repo.huaweicloud.com/repository/pypi/simple
+ALIYUN_PIP_INDEX=https://mirrors.aliyun.com/pypi/simple/
+TUNA_PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+PIP_INDEX_CANDIDATES=(
+  "$CLUSTER_PIP_INDEX"
+  "$HUAWEICLOUD_PIP_INDEX"
+  "$ALIYUN_PIP_INDEX"
+  "$TUNA_PIP_INDEX"
+)
 
 pip_ascend() {
   python -m pip install --extra-index-url "$ASCEND_PIP_INDEX" "$@"
 }
 
+# 探测 URL 是否有响应；TLS 信任问题算可达（那是本机证书问题，不是网络问题）。
+url_reachable() {
+  python - "$1" <<'PY'
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=8) as resp:
+        sys.exit(0 if resp.status < 500 else 1)
+except urllib.error.HTTPError as exc:
+    sys.exit(0 if exc.code < 500 else 1)
+except ssl.SSLError:
+    sys.exit(0)
+except urllib.error.URLError as exc:
+    sys.exit(0 if isinstance(exc.reason, ssl.SSLError) else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
+# pip 源按顺序探测：集群内缓存 → 华为云 → 阿里云 → 清华。
 select_pip_index() {
-  # The in-cluster pip cache was decommissioned; use the public mirror.
-  export PIP_INDEX_URL="${FALLBACK_PIP_INDEX:-${ALIYUN_PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple}}"
+  local candidate
+  for candidate in "${PIP_INDEX_CANDIDATES[@]}"; do
+    if url_reachable "$candidate"; then
+      export PIP_INDEX_URL="$candidate"
+      case "$candidate" in
+        http://cache-service.*)
+          export PIP_TRUSTED_HOST="cache-service.nginx-pypi-cache.svc.cluster.local"
+          ;;
+        *)
+          unset PIP_TRUSTED_HOST
+          ;;
+      esac
+      echo "pip index: $PIP_INDEX_URL"
+      return
+    fi
+    echo "pip index candidate unreachable, skipping: $candidate" >&2
+  done
+  export PIP_INDEX_URL="$ALIYUN_PIP_INDEX"
   unset PIP_TRUSTED_HOST
-  echo "pip index: $PIP_INDEX_URL"
+  echo "pip index: $PIP_INDEX_URL (fallback)"
 }
 
 ensure_torch_stack() {
@@ -53,21 +102,23 @@ supported_profiles() {
 # under a mkdir lock, so concurrent legs wait instead of racing.
 # Replaces the legacy /data/ci-cache/modelscope bind-mount +
 # in-setup modelscope download (the engine mounts no project volumes).
+# modelscope is installed only when the shared cache misses.
 resolve_model() {
   local hf_id="$1" var="$2"
   local source="huggingface"
   if [[ "${RUNNER_NAME:-}" == linux-aarch64-a3-* ]]; then
     source="modelscope"
-    python -m pip install "modelscope==1.37.0"
   else
     export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
   fi
+  export PIP_FALLBACK_INDEXES="${PIP_INDEX_CANDIDATES[*]}"
   local resolved
   resolved=$(python3 - "$hf_id" "$source" <<'PY' | tee /dev/stderr | sed -n "s/^RESOLVED=//p" | tail -n 1
 import glob
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -138,6 +189,27 @@ def resolve_huggingface():
     return snapshot
 
 
+def ensure_modelscope():
+    # Cache hits never import modelscope, so install only on a miss.
+    current = os.environ.get("PIP_INDEX_URL", "")
+    candidates = [current] if current else []
+    candidates += [c for c in os.environ.get("PIP_FALLBACK_INDEXES", "").split()
+                   if c and c not in candidates]
+    for candidate in candidates or [""]:
+        env = dict(os.environ)
+        if candidate:
+            env["PIP_INDEX_URL"] = candidate
+            if not candidate.startswith("http://"):
+                env.pop("PIP_TRUSTED_HOST", None)
+        print(f"installing modelscope==1.37.0 via {candidate or 'default index'}",
+              flush=True)
+        if subprocess.run(
+                [sys.executable, "-m", "pip", "install", "modelscope==1.37.0"],
+                env=env).returncode == 0:
+            return
+    raise SystemExit("pip install modelscope==1.37.0 failed on all indexes")
+
+
 def resolve_modelscope():
     root = Path(hf_home) / "modelscope"
     target = root / model_id
@@ -147,6 +219,7 @@ def resolve_modelscope():
         return str(target)
     print(f"{model_id}: not in the shared cache ({target}); filling it via ModelScope",
           flush=True)
+    ensure_modelscope()
     from modelscope import snapshot_download
 
     lock = root / "guard-locks" / (model_id.replace("/", "--") + ".lock")
