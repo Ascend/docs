@@ -1,0 +1,442 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="zh-CN" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ROLL &mdash; 昇腾开源  文档</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+      <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=ed31bf93" />
+      <link rel="stylesheet" type="text/css" href="../../_static/sphinx-design.min.css?v=6a604523" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=7d86a446"></script>
+      <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../../_static/copybutton.js?v=f281be69"></script>
+      <script src="../../_static/package_info.js?v=2b3ed588"></script>
+      <script src="../../_static/statistics.js?v=da671b53"></script>
+      <script src="../../_static/translations.js?v=540d3cec"></script>
+      <script data-sd-tabs-storage-prefix="sphinx-design-tab-id-" src="../../_static/design-tabs.js?v=fcb327ea"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="索引" href="../../genindex.html" />
+    <link rel="search" title="搜索" href="../../search.html" />
+    <link rel="next" title="Speculators" href="../speculators/index.html" />
+    <link rel="prev" title="peft" href="../peft/index.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            昇腾开源
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="搜索文档" aria-label="搜索文档" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="导航菜单">
+              <p class="caption" role="heading"><span class="caption-text">🏁 开始使用</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../ascend/quick_install.html">快速安装昇腾环境</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">🏗️  基础设施与框架</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../accelerate/index.html">accelerate</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../xla/index.html">xla</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../deepspeed/index.html">DeepSpeed</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../kernels/index.html">kernels</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../pytorch/index.html">pytorch</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../Ray/index.html">Ray</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../transformers/index.html">transformers</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">🧠 训练与微调框架</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../areno/index.html">areno</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../axolotl/index.html">axolotl</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../LLaMA-Factory/index.html">LLaMA-Factory</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../colossalai/index.html">ColossalAI</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../mmengine/index.html">mmengine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ms-swift/index.html">ms-swift</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../minionerec/index.html">MiniOneRec</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../peft/index.html">peft</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">ROLL</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#前置条件">前置条件</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#硬件">硬件</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#基础软件">基础软件</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#cann">加载 CANN 环境</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#安装依赖">安装依赖</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#vllm-vllm-ascend">安装 vLLM 和 vLLM-Ascend</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#torch-torch-npu">安装 torch 和 torch_npu</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#安装-roll">安装 ROLL</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#运行示例">运行示例</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#示例一单节点流水线">示例一：单节点流水线</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#agentic-pipeline">示例二：agentic pipeline</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#外部链接">外部链接</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../speculators/index.html">Speculators</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../specforge/index.html">SpecForge</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../tensordict/index.html">TensorDict</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../torchtitan/index.html">torchtitan</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../torchvision/index.html">torchvision</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../torchtune/index.html">torchtune</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../trl/index.html">TRL</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../unsloth/index.html">Unsloth</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../twinkle/index.html">Twinkle</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../VeOmni/index.html">VeOmni</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../verl/index.html">verl</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../dgl/index.html">DGL (Huawei Ascend NPU)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../pyg/index.html">PyG</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../xtuner/index.html">xtuner</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">🚀 推理与服务</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../aibrix/index.html">AIBrix</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../bitsandbytes/index.html">bitsandbytes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ktransformers/index.html">KTransformers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../cache-dit/index.html">cache-dit</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../flagscale/index.html">FlagScale</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../llama_cpp/index.html">llama.cpp</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ollama/index.html">Ollama (Ascend NPU)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../internlm/index.html">InternLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../llm_compressor/index.html">llm-compressor</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../llm_d/index.html">llm-d</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../lmcache/index.html">LMCache</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../lm_deploy/index.html">lmdeploy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fastchat/index.html">FastChat</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../mooncake/index.html">Mooncake</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../onnxruntime/index.html">onnxruntime</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../rtp_llm/index.html">RTP-LLM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../sentence_transformers/index.html">sentence-transformers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../sglang/index.html">sglang</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../tgi/index.html">text-generation-inference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../torchchat/index.html">torchchat</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../vllm-ascend/index.html">vLLM-Ascend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../xllm/index.html">xllm</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../lightx2v/index.html">LightX2V</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">⚙️ 算子开发与编程</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../triton-ascend/index.html">Triton-Ascend</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../liger-kernel/index.html">Liger-Kernel</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../flash-linear-attention/index.html">flash-linear-attention</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">🎨 多模态、应用与评测</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../Diffusers/index.html">Diffusers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../xdit/index.html">xDiT</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../diffsynth_studio/index.html">DiffSynth-Studio</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../evalscope/index.html">evalscope</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../lm_evaluation/index.html">lm-evaluation-harness</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../vbench/index.html">VBench</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../open_clip/index.html">open_clip</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../opencompass/index.html">opencompass</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../opencv/index.html">opencv</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../sd_webui/index.html">stable-diffusion-webui</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../timm/index.html">pytorch-image-models</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../wenet/index.html">wenet</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../whisper_cpp/index.html">whisper.cpp</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../funasr/index.html">FunASR</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../modelscope/index.html">ModelScope</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../comfyui/index.html">ComfyUI</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="移动版导航菜单" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">昇腾开源</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="页面导航">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">ROLL</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/sources/roll/index.rst.txt" rel="nofollow"> 查看页面源码</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="roll">
+<h1>ROLL<a class="headerlink" href="#roll" title="链接到此标题。"></a></h1>
+<p>在昇腾 NPU 上安装 ROLL，并分别运行 FrozenLake（冰湖）和 Sokoban（推箱子）两个强化学习示例。</p>
+<section id="前置条件">
+<span id="id1"></span><h2>前置条件<a class="headerlink" href="#前置条件" title="链接到此标题。"></a></h2>
+<section id="硬件">
+<span id="id2"></span><h3>硬件<a class="headerlink" href="#硬件" title="链接到此标题。"></a></h3>
+<p>Atlas 900 A2 或 A3 训练系列产品，并按需完成物理机或容器内的设备挂载。</p>
+</section>
+<section id="基础软件">
+<span id="id3"></span><h3>基础软件<a class="headerlink" href="#基础软件" title="链接到此标题。"></a></h3>
+<p>在运行本文档示例之前，你的机器上已经装好并可用：</p>
+<ul class="simple">
+<li><p>可用的 Python 环境</p></li>
+<li><p>可用的 CANN（参考<a class="reference external" href="https://ascend.github.io/docs/sources/ascend/quick_install.html">快速安装昇腾环境</a>）</p></li>
+</ul>
+<p>本文档示例在 Atlas 900 A2 训练系列产品，Python 3.11 和 CANN 9.1.0环境下验证通过。</p>
+<p>本文档配套镜像：</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.1.0-910b-ubuntu22.04-py3.11
+</pre></div>
+</div>
+</section>
+</section>
+<section id="cann">
+<span id="加载-cann-环境"></span><h2>加载 CANN 环境<a class="headerlink" href="#cann" title="链接到此标题。"></a></h2>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nb">source</span><span class="w"> </span>/usr/local/Ascend/ascend-toolkit/set_env.sh
+</pre></div>
+</div>
+</section>
+<section id="安装依赖">
+<span id="id4"></span><h2>安装依赖<a class="headerlink" href="#安装依赖" title="链接到此标题。"></a></h2>
+<section id="vllm-vllm-ascend">
+<span id="安装-vllm-和-vllm-ascend"></span><h3>安装 vLLM 和 vLLM-Ascend<a class="headerlink" href="#vllm-vllm-ascend" title="链接到此标题。"></a></h3>
+<p>安装 vLLM 和昇腾 Triton，并从源码构建 vLLM-Ascend。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>--index-url<span class="w"> </span>https://repo.huaweicloud.com/repository/pypi/simple<span class="w"> </span><span class="nv">vllm</span><span class="o">==</span><span class="m">0</span>.30.0
+git<span class="w"> </span>clone<span class="w"> </span>--depth<span class="w"> </span><span class="m">1</span><span class="w"> </span>--branch<span class="w"> </span>v0.30.0rc2<span class="w"> </span>--recurse-submodules<span class="w"> </span>https://github.com/vllm-project/vllm-ascend.git
+pip<span class="w"> </span>install<span class="w"> </span>--index-url<span class="w"> </span>https://repo.huaweicloud.com/repository/pypi/simple<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--extra-index-url<span class="w"> </span>https://repo.huaweicloud.com/ascend/repos/pypi<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-e<span class="w"> </span>./vllm-ascend<span class="w"> </span>triton-ascend<span class="o">==</span><span class="m">3</span>.2.2
+</pre></div>
+</div>
+<p>vLLM-Ascend 的推理进程初始化时会加载线性注意力算子库。本文档面向 A2，配套安装 A2 版本的 <code class="docutils literal notranslate"><span class="pre">flash-linear-attention-npu-a2</span></code>。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>--index-url<span class="w"> </span>https://repo.huaweicloud.com/repository/pypi/simple<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--extra-index-url<span class="w"> </span>https://repo.huaweicloud.com/ascend/repos/pypi<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>flash-linear-attention-npu-a2<span class="o">==</span><span class="m">26</span>.9.1
+</pre></div>
+</div>
+<div class="note admonition">
+<p class="admonition-title">Note</p>
+<p>昇腾镜像源按硬件提供不同的包。A3 需要使用 <code class="docutils literal notranslate"><span class="pre">flash-linear-attention-npu-a3</span></code>，其他硬件请参考 <a class="reference external" href="https://docs.vllm.ai/projects/ascend/en/v0.30.0/getting_started/installation.html">vLLM-Ascend 安装指南</a> 选择对应的包。</p>
+</div>
+<p>核对 vLLM 和 Triton 的版本，运行下面python代码：</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">importlib.metadata</span><span class="w"> </span><span class="kn">import</span> <span class="n">version</span>
+
+<span class="k">for</span> <span class="n">package</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"vllm"</span><span class="p">,</span> <span class="s2">"vllm-ascend"</span><span class="p">,</span> <span class="s2">"triton-ascend"</span><span class="p">):</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">package</span><span class="si">}</span><span class="s2">==</span><span class="si">{</span><span class="n">version</span><span class="p">(</span><span class="n">package</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>输出结果如下：</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">vllm</span><span class="o">==</span><span class="m">0</span>.30.0
+vllm-ascend<span class="o">==</span><span class="m">0</span>.30.0rc2
+triton-ascend<span class="o">==</span><span class="m">3</span>.2.2
+</pre></div>
+</div>
+</section>
+<section id="torch-torch-npu">
+<span id="安装-torch-和-torch_npu"></span><h3>安装 torch 和 torch_npu<a class="headerlink" href="#torch-torch-npu" title="链接到此标题。"></a></h3>
+<p>安装匹配的 PyTorch 软件栈：</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>--index-url<span class="w"> </span>https://download.pytorch.org/whl/cpu<span class="w"> </span>--extra-index-url<span class="w"> </span>https://repo.huaweicloud.com/repository/pypi/simple<span class="w"> </span><span class="nv">torch</span><span class="o">==</span><span class="m">2</span>.10.0+cpu<span class="w"> </span><span class="nv">torchvision</span><span class="o">==</span><span class="m">0</span>.25.0<span class="w"> </span><span class="nv">torchaudio</span><span class="o">==</span><span class="m">2</span>.10.0
+pip<span class="w"> </span>install<span class="w"> </span>--extra-index-url<span class="w"> </span>https://repo.huaweicloud.com/ascend/repos/pypi<span class="w"> </span>--no-deps<span class="w"> </span>torch-npu<span class="o">==</span><span class="m">2</span>.10.0.post4
+</pre></div>
+</div>
+<p>核对 PyTorch 软件栈的版本，运行下面python代码：</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">importlib.metadata</span><span class="w"> </span><span class="kn">import</span> <span class="n">version</span>
+
+<span class="k">for</span> <span class="n">package</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"torch"</span><span class="p">,</span> <span class="s2">"torch-npu"</span><span class="p">,</span> <span class="s2">"torchvision"</span><span class="p">,</span> <span class="s2">"torchaudio"</span><span class="p">):</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">package</span><span class="si">}</span><span class="s2">==</span><span class="si">{</span><span class="n">version</span><span class="p">(</span><span class="n">package</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>输出结果如下：</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">torch</span><span class="o">==</span><span class="m">2</span>.10.0+cpu
+torch-npu<span class="o">==</span><span class="m">2</span>.10.0.post4
+<span class="nv">torchvision</span><span class="o">==</span><span class="m">0</span>.25.0
+<span class="nv">torchaudio</span><span class="o">==</span><span class="m">2</span>.10.0
+</pre></div>
+</div>
+</section>
+<section id="安装-roll">
+<span id="id5"></span><h3>安装 ROLL<a class="headerlink" href="#安装-roll" title="链接到此标题。"></a></h3>
+<p>克隆 ROLL 默认分支并从源码安装。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/alibaba/ROLL.git
+<span class="nb">cd</span><span class="w"> </span>ROLL
+pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>requirements_common.txt<span class="w"> </span><span class="s2">"torch==2.10.0+cpu"</span><span class="w"> </span><span class="s2">"tensordict==0.14.3"</span><span class="w"> </span><span class="s2">"pyarrow&lt;26.0.0"</span>
+pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"numpy&gt;=2.0,&lt;2.3"</span>
+pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </span>.
+<span class="nb">cd</span><span class="w"> </span>..
+</pre></div>
+</div>
+<p>查看已安装的 ROLL 版本，运行下面python代码：</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">importlib.metadata</span><span class="w"> </span><span class="kn">import</span> <span class="n">version</span>
+
+<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"roll==</span><span class="si">{</span><span class="n">version</span><span class="p">(</span><span class="s1">'roll'</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>输出结果如下：</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">roll</span><span class="o">==</span>xxx
+</pre></div>
+</div>
+<div class="note admonition">
+<p class="admonition-title">Note</p>
+<p>输出中的 <code class="docutils literal notranslate"><span class="pre">xxx</span></code> 为已安装的 ROLL 版本。</p>
+</div>
+</section>
+</section>
+<section id="运行示例">
+<span id="id6"></span><h2>运行示例<a class="headerlink" href="#运行示例" title="链接到此标题。"></a></h2>
+<p><strong>安装示例依赖。</strong> Transformers 与 vLLM-Ascend 0.30.0rc2 配套，TensorBoard 用于记录和读取训练指标。vLLM 的预编译包会带入依赖 CUDA 的 TorchCodec，这两个文本示例不需要音视频解码，安装完成后将其卸载，避免导入 vLLM 时找不到 <code class="docutils literal notranslate"><span class="pre">libnvrtc.so.13</span></code>。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="nv">transformers</span><span class="o">==</span><span class="m">5</span>.14.1<span class="w"> </span><span class="nv">tensorboard</span><span class="o">==</span><span class="m">2</span>.20.0
+pip<span class="w"> </span>uninstall<span class="w"> </span>-y<span class="w"> </span>torchcodec
+</pre></div>
+</div>
+<p>核对示例依赖的版本，运行下面python代码：</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">importlib.metadata</span><span class="w"> </span><span class="kn">import</span> <span class="n">version</span>
+
+<span class="k">for</span> <span class="n">package</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"transformers"</span><span class="p">,</span> <span class="s2">"tensorboard"</span><span class="p">):</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">package</span><span class="si">}</span><span class="s2">==</span><span class="si">{</span><span class="n">version</span><span class="p">(</span><span class="n">package</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>输出结果如下：</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nv">transformers</span><span class="o">==</span><span class="m">5</span>.14.1
+<span class="nv">tensorboard</span><span class="o">==</span><span class="m">2</span>.20.0
+</pre></div>
+</div>
+<p>两个示例默认使用 Megatron。在昇腾 NPU 上运行前，请在 <code class="docutils literal notranslate"><span class="pre">ROLL</span></code> 的上一级目录运行以下 Python 代码，将训练策略切换为 FSDP2，并关闭推理侧的 FRACTAL_NZ 权重格式以支持权重同步。当前 ROLL 的 NPU 后端不支持远程批次，因此还需禁用 TransferQueue。</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">yaml</span>
+
+<span class="k">for</span> <span class="n">path</span> <span class="ow">in</span> <span class="p">(</span>
+    <span class="n">Path</span><span class="p">(</span><span class="s2">"ROLL/examples/agentic_demo/agent_val_frozen_lake_single_node_demo.yaml"</span><span class="p">),</span>
+    <span class="n">Path</span><span class="p">(</span><span class="s2">"ROLL/examples/qwen2.5-0.5B-agentic/agentic_val_sokoban.yaml"</span><span class="p">),</span>
+<span class="p">):</span>
+    <span class="n">cfg</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">path</span><span class="o">.</span><span class="n">read_text</span><span class="p">(</span><span class="n">encoding</span><span class="o">=</span><span class="s2">"utf-8"</span><span class="p">))</span>
+    <span class="n">cfg</span><span class="p">[</span><span class="s2">"transfer_backend"</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"backend_name"</span><span class="p">:</span> <span class="kc">None</span><span class="p">}</span>
+    <span class="n">cfg</span><span class="p">[</span><span class="s2">"actor_train"</span><span class="p">][</span><span class="s2">"strategy_args"</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s2">"strategy_name"</span><span class="p">:</span> <span class="s2">"fsdp2_train"</span><span class="p">,</span>
+        <span class="s2">"strategy_config"</span><span class="p">:</span> <span class="p">{</span><span class="s2">"fsdp_size"</span><span class="p">:</span> <span class="n">cfg</span><span class="p">[</span><span class="s2">"num_gpus_per_node"</span><span class="p">]},</span>
+    <span class="p">}</span>
+    <span class="n">inference_config</span> <span class="o">=</span> <span class="n">cfg</span><span class="p">[</span><span class="s2">"actor_infer"</span><span class="p">][</span><span class="s2">"strategy_args"</span><span class="p">][</span><span class="s2">"strategy_config"</span><span class="p">]</span>
+    <span class="n">inference_config</span><span class="o">.</span><span class="n">setdefault</span><span class="p">(</span><span class="s2">"additional_config"</span><span class="p">,</span> <span class="p">{})[</span><span class="s2">"weight_nz_mode"</span><span class="p">]</span> <span class="o">=</span> <span class="mi">0</span>
+    <span class="n">path</span><span class="o">.</span><span class="n">write_text</span><span class="p">(</span><span class="n">yaml</span><span class="o">.</span><span class="n">safe_dump</span><span class="p">(</span><span class="n">cfg</span><span class="p">,</span> <span class="n">sort_keys</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">allow_unicode</span><span class="o">=</span><span class="kc">True</span><span class="p">),</span> <span class="n">encoding</span><span class="o">=</span><span class="s2">"utf-8"</span><span class="p">)</span>
+</pre></div>
+</div>
+<section id="示例一单节点流水线">
+<span id="id7"></span><h3>示例一：单节点流水线<a class="headerlink" href="#示例一单节点流水线" title="链接到此标题。"></a></h3>
+<p>在 ROLL 仓库根目录运行官方单节点脚本，完成后返回上一级目录。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>ROLL
+bash<span class="w"> </span>examples/agentic_demo/run_agentic_pipeline_frozen_lake_single_node_demo.sh
+<span class="nb">cd</span><span class="w"> </span>..
+</pre></div>
+</div>
+<p><strong>检验运行结果。</strong> 在 <code class="docutils literal notranslate"><span class="pre">ROLL</span></code> 的上一级目录运行以下python代码：</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">yaml</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">tensorboard.backend.event_processing.event_accumulator</span><span class="w"> </span><span class="kn">import</span> <span class="n">EventAccumulator</span>
+
+<span class="n">config</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="s2">"ROLL/examples/agentic_demo/agent_val_frozen_lake_single_node_demo.yaml"</span><span class="p">)</span>
+<span class="n">cfg</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">config</span><span class="o">.</span><span class="n">read_text</span><span class="p">(</span><span class="n">encoding</span><span class="o">=</span><span class="s2">"utf-8"</span><span class="p">))</span>
+<span class="n">log_dir</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="s2">"ROLL"</span><span class="p">)</span> <span class="o">/</span> <span class="n">cfg</span><span class="p">[</span><span class="s2">"tracker_kwargs"</span><span class="p">][</span><span class="s2">"log_dir"</span><span class="p">]</span> <span class="o">/</span> <span class="n">cfg</span><span class="p">[</span><span class="s2">"exp_name"</span><span class="p">]</span>
+<span class="n">latest</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">run</span> <span class="k">for</span> <span class="n">run</span> <span class="ow">in</span> <span class="n">log_dir</span><span class="o">.</span><span class="n">glob</span><span class="p">(</span><span class="s2">"????????-??????"</span><span class="p">)</span> <span class="k">if</span> <span class="n">run</span><span class="o">.</span><span class="n">is_dir</span><span class="p">())</span>
+<span class="n">metrics</span> <span class="o">=</span> <span class="n">EventAccumulator</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">latest</span><span class="p">))</span><span class="o">.</span><span class="n">Reload</span><span class="p">()</span>
+<span class="n">score</span> <span class="o">=</span> <span class="n">metrics</span><span class="o">.</span><span class="n">Scalars</span><span class="p">(</span><span class="s2">"critic/score/mean"</span><span class="p">)[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"FrozenLake 训练步：</span><span class="si">{</span><span class="n">score</span><span class="o">.</span><span class="n">step</span><span class="si">}</span><span class="s2">，平均得分：</span><span class="si">{</span><span class="n">score</span><span class="o">.</span><span class="n">value</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>预期输出格式如下，训练步和平均得分以实际结果为准。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>FrozenLake<span class="w"> </span>训练步：xxx，平均得分：xxx
+</pre></div>
+</div>
+</section>
+<section id="agentic-pipeline">
+<span id="示例二agentic-pipeline"></span><h3>示例二：agentic pipeline<a class="headerlink" href="#agentic-pipeline" title="链接到此标题。"></a></h3>
+<p>使用配置文件执行 agentic pipeline</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>ROLL
+python<span class="w"> </span>examples/start_agentic_pipeline.py<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--config_path<span class="w"> </span>qwen2.5-0.5B-agentic<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--config_name<span class="w"> </span>agentic_val_sokoban
+<span class="nb">cd</span><span class="w"> </span>..
+</pre></div>
+</div>
+<p><strong>检验运行结果。</strong> 运行下面python代码：</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">yaml</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">tensorboard.backend.event_processing.event_accumulator</span><span class="w"> </span><span class="kn">import</span> <span class="n">EventAccumulator</span>
+
+<span class="n">config</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="s2">"ROLL/examples/qwen2.5-0.5B-agentic/agentic_val_sokoban.yaml"</span><span class="p">)</span>
+<span class="n">cfg</span> <span class="o">=</span> <span class="n">yaml</span><span class="o">.</span><span class="n">safe_load</span><span class="p">(</span><span class="n">config</span><span class="o">.</span><span class="n">read_text</span><span class="p">(</span><span class="n">encoding</span><span class="o">=</span><span class="s2">"utf-8"</span><span class="p">))</span>
+<span class="n">log_dir</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="s2">"ROLL"</span><span class="p">)</span> <span class="o">/</span> <span class="n">cfg</span><span class="p">[</span><span class="s2">"tracker_kwargs"</span><span class="p">][</span><span class="s2">"log_dir"</span><span class="p">]</span> <span class="o">/</span> <span class="n">cfg</span><span class="p">[</span><span class="s2">"exp_name"</span><span class="p">]</span>
+<span class="n">latest</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">run</span> <span class="k">for</span> <span class="n">run</span> <span class="ow">in</span> <span class="n">log_dir</span><span class="o">.</span><span class="n">glob</span><span class="p">(</span><span class="s2">"????????-??????"</span><span class="p">)</span> <span class="k">if</span> <span class="n">run</span><span class="o">.</span><span class="n">is_dir</span><span class="p">())</span>
+<span class="n">metrics</span> <span class="o">=</span> <span class="n">EventAccumulator</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">latest</span><span class="p">))</span><span class="o">.</span><span class="n">Reload</span><span class="p">()</span>
+<span class="n">score</span> <span class="o">=</span> <span class="n">metrics</span><span class="o">.</span><span class="n">Scalars</span><span class="p">(</span><span class="s2">"critic/score/mean"</span><span class="p">)[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+<span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Sokoban 训练步：</span><span class="si">{</span><span class="n">score</span><span class="o">.</span><span class="n">step</span><span class="si">}</span><span class="s2">，平均得分：</span><span class="si">{</span><span class="n">score</span><span class="o">.</span><span class="n">value</span><span class="si">:</span><span class="s2">.3f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>预期输出格式如下，训练步和平均得分以实际结果为准。</p>
+<div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>Sokoban<span class="w"> </span>训练步：xxx，平均得分：xxx
+</pre></div>
+</div>
+</section>
+</section>
+<section id="外部链接">
+<span id="id8"></span><h2>外部链接<a class="headerlink" href="#外部链接" title="链接到此标题。"></a></h2>
+<ul class="simple">
+<li><p>GitHub：<a class="reference external" href="https://github.com/alibaba/ROLL">alibaba/ROLL</a></p></li>
+<li><p>文档中心：<a class="reference external" href="https://alibaba.github.io/ROLL/zh-Hans/">ROLL Docs</a></p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="页脚">
+        <a href="../peft/index.html" class="btn btn-neutral float-left" title="peft" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> 上一页</a>
+        <a href="../speculators/index.html" class="btn btn-neutral float-right" title="Speculators" accesskey="n" rel="next">下一页 <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; 版权所有 2024, Ascend。</p>
+  </div>
+
+  利用 <a href="https://www.sphinx-doc.org/">Sphinx</a> 构建，使用的 
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">主题</a>
+    由 <a href="https://readthedocs.org">Read the Docs</a> 开发.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
