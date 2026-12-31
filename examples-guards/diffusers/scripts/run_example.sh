@@ -35,6 +35,8 @@ if [[ ! -f "$LAUNCH_PATH" ]]; then
   exit 1
 fi
 
+# Pretrained weights, datasets and implicit Hub IDs were resolved by setup.
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 mkdir -p "$CI_OUTPUT_DIR"
 
 if command -v python3 >/dev/null 2>&1; then
@@ -72,12 +74,25 @@ tokens = []
 for item in items:
     if not isinstance(item, str) or not item.strip():
         raise SystemExit('OVERLAY_ARGS items must be non-empty strings')
-    tokens.extend(shlex.split(os.path.expandvars(item), posix=True))
+    for token in shlex.split(item, posix=True):
+        value = os.path.expandvars(token)
+        if '${' in value:
+            raise SystemExit(f'Unresolved overlay variable: {token}')
+        # Multi-subject DreamBooth accepts comma-separated image directories.
+        for part in token.split(','):
+            if part.startswith('${FIXTURE_DIR}/') or (
+                part.endswith(('_PATH}', '_DIR}')) and part != '${CI_OUTPUT_DIR}'
+            ):
+                path = os.path.expandvars(part)
+                if not os.path.exists(path):
+                    raise SystemExit(f'Missing input for {part}: {path}')
+        tokens.append(value)
 print(' '.join(shlex.quote(token) for token in tokens))
 PY
 }
 
-eval "EXTRA_ARGS=( $(expand_overlay) )"
+overlay=$(expand_overlay)
+eval "EXTRA_ARGS=( $overlay )"
 
 echo "running $LAUNCH_PATH with ${#EXTRA_ARGS[@]} overlay args"
 if ((${#EXTRA_ARGS[@]})); then
