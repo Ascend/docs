@@ -21,6 +21,7 @@ lock.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from datasets import load_dataset, load_dataset_builder
+from datasets import DatasetInfo, load_dataset, load_dataset_builder
 from datasets.naming import camelcase_to_snakecase
 from huggingface_hub import HfApi, snapshot_download
 from modelscope import snapshot_download as ms_snapshot_download
@@ -245,6 +246,10 @@ def publish(asset: Asset, src: Path, sha: str) -> Path:
         if (not item.is_file() or rel.parts[0] == '.cache'
                 or rel.as_posix() in MODELSCOPE_METADATA):
             continue
+        if (asset.repo_type == 'dataset'
+                and rel.as_posix() == 'dataset_infos.json'
+                and not valid_dataset_infos(item)):
+            continue
         dest = snap / rel
         if intact(dest, item):
             continue
@@ -317,6 +322,35 @@ def dataset_cache_subdir(repo_id: str) -> tuple[str, str, str]:
     return repo_id, snake_name, snake_name
 
 
+def valid_dataset_infos(path: Path) -> bool:
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            return False
+        for info in payload.values():
+            if not isinstance(info, dict):
+                return False
+            DatasetInfo.from_dict(info)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        TypeError,
+        ValueError,
+        KeyError,
+        AttributeError,
+    ):
+        return False
+    return True
+
+
+def stage_dataset_snapshot(snap: Path, link: Path) -> None:
+    link.mkdir()
+    for entry in snap.iterdir():
+        if entry.name == 'dataset_infos.json' and not valid_dataset_infos(entry):
+            continue
+        (link / entry.name).symlink_to(entry)
+
+
 def materialize_dataset_arrow(asset: Asset, snap: Path) -> Path:
     raw_name, snake_name, cache_subdir = dataset_cache_subdir(asset.hf_id)
     cache_root = datasets_cache_root()
@@ -325,7 +359,7 @@ def materialize_dataset_arrow(asset: Asset, snap: Path) -> Path:
             dir=cache_root, prefix='.guard-arrow-') as stage_dir:
         stage = Path(stage_dir)
         link = stage / raw_name
-        link.symlink_to(snap)
+        stage_dataset_snapshot(snap, link)
         tmp_cache = stage / 'cache'
         builder = load_dataset_builder(str(link), cache_dir=str(tmp_cache))
         builder.download_and_prepare()

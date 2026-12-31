@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from datasets import load_dataset, load_dataset_builder
+from datasets import DatasetInfo, load_dataset, load_dataset_builder
 from datasets.naming import camelcase_to_snakecase
 from huggingface_hub import snapshot_download, try_to_load_from_cache
 from modelscope.hub import file_download as ms_file_download
@@ -245,6 +245,12 @@ def publish(src: Path, repo_id: str, origin: str, dataset: bool = False) -> Path
         rel = item.relative_to(src)
         if rel.parts[0] in SKIP_DIRS or item.name in SKIP_NAMES:
             continue
+        if (
+            dataset
+            and rel.as_posix() == "dataset_infos.json"
+            and not valid_dataset_infos(item)
+        ):
+            continue
         dest = snap / rel
         real = item.resolve() if item.is_symlink() else item
         if dest.exists() or dest.is_symlink():
@@ -438,10 +444,39 @@ def dataset_data_files(snap: Path) -> list[Path]:
     return found
 
 
-def dataset_snapshot_path(dataset_id: str) -> Path | None:
+def valid_dataset_infos(path: Path) -> bool:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return False
+        for info in payload.values():
+            if not isinstance(info, dict):
+                return False
+            DatasetInfo.from_dict(info)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        TypeError,
+        ValueError,
+        KeyError,
+        AttributeError,
+    ):
+        return False
+    return True
+
+
+def stage_dataset_snapshot(snap: Path, link: Path) -> None:
+    link.mkdir()
+    for entry in snap.iterdir():
+        if entry.name == "dataset_infos.json" and not valid_dataset_infos(entry):
+            continue
+        (link / entry.name).symlink_to(entry)
+
+
+def dataset_snapshot_paths(dataset_id: str) -> list[Path]:
     root = repo_dir(dataset_id, dataset=True)
     if not root.is_dir() or has_unfinished_blobs(root):
-        return None
+        return []
     candidates: list[Path] = []
     refs = root / "refs" / "main"
     if refs.is_file():
@@ -457,10 +492,7 @@ def dataset_snapshot_path(dataset_id: str) -> Path | None:
         ):
             if entry not in candidates:
                 candidates.append(entry)
-    for snap in candidates:
-        if snap.is_dir() and dataset_data_files(snap):
-            return snap
-    return None
+    return [snap for snap in candidates if snap.is_dir() and dataset_data_files(snap)]
 
 
 def publish_arrow_tree(built: Path, dest: Path) -> None:
@@ -493,7 +525,7 @@ def materialize_dataset_arrow(
     ) as stage_dir:
         stage = Path(stage_dir)
         link = stage / raw_name
-        link.symlink_to(snap)
+        stage_dataset_snapshot(snap, link)
         tmp_cache = stage / "cache"
         kwargs: dict[str, str] = {"cache_dir": str(tmp_cache)}
         if name:
@@ -555,8 +587,7 @@ def prefetch_dataset(dataset_id: str, name: str | None, split: str | None) -> No
             flush=True,
         )
         return
-    snap = dataset_snapshot_path(dataset_id)
-    if snap is not None:
+    for snap in dataset_snapshot_paths(dataset_id):
         try:
             ensure_arrow_from_snapshot(snap, dataset_id, name, split)
             print(
