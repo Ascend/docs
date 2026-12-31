@@ -285,14 +285,18 @@ def component_config(name):
 def validate(root, key, fp16):
     if key in DATASETS:
         return validate_dataset(root, key)
+    # A full snapshot can include unused files such as ddpm_dummy's empty scheduler config.
+    if key in FILE_ONLY:
+        check_files([root / FILE_ONLY[key]], key)
+        return root
 
     components = required_components(key)
     index = root / "model_index.json"
     if components and key != "GLIGEN":
         components = check_files([index], key)[index]
     paths = {root / name / component_config(name) for name in components}
-    if key in SINGLE or key in FILE_ONLY:
-        paths.add(root / FILE_ONLY.get(key, "config.json"))
+    if key in SINGLE:
+        paths.add(root / "config.json")
     if key == "QWEN_MODEL_PATH":
         paths.update((root / "tokenizer.json", root / "tokenizer_config.json"))
     if key in ("KANDINSKY_PRIOR_PATH", "GLIGEN"):
