@@ -21,8 +21,10 @@ lock.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,7 +35,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from datasets import load_dataset
+from datasets import DatasetInfo, load_dataset, load_dataset_builder
+from datasets.naming import camelcase_to_snakecase
 from huggingface_hub import HfApi, snapshot_download
 from modelscope import snapshot_download as ms_snapshot_download
 from safetensors import SafetensorError, safe_open
@@ -119,11 +122,19 @@ def corrupt_shards(root: Path) -> list[Path]:
     ]
 
 
+def has_unfinished_blobs(root: Path) -> bool:
+    if any(root.rglob('*.incomplete')):
+        return True
+    blobs = root / 'blobs'
+    return blobs.is_dir() and any(blobs.glob('sha256--*'))
+
+
 def cached_snapshot(asset: Asset) -> Path | None:
-    refs = repo_dir(asset) / 'refs' / 'main'
-    if not refs.is_file():
+    root = repo_dir(asset)
+    refs = root / 'refs' / 'main'
+    if not refs.is_file() or has_unfinished_blobs(root):
         return None
-    snap = repo_dir(asset) / 'snapshots' / refs.read_text().strip()
+    snap = root / 'snapshots' / refs.read_text().strip()
     if not snap.is_dir():
         return None
     if not all(any(path.is_file() for path in snap.glob(pattern))
@@ -235,6 +246,10 @@ def publish(asset: Asset, src: Path, sha: str) -> Path:
         if (not item.is_file() or rel.parts[0] == '.cache'
                 or rel.as_posix() in MODELSCOPE_METADATA):
             continue
+        if (asset.repo_type == 'dataset'
+                and rel.as_posix() == 'dataset_infos.json'
+                and not valid_dataset_infos(item)):
+            continue
         dest = snap / rel
         if intact(dest, item):
             continue
@@ -281,26 +296,113 @@ def fetch(asset: Asset) -> Path:
     return snap
 
 
-def verify_dataset(asset: Asset) -> None:
-    """Materialize the dataset from the planted hub snapshot.
+def datasets_cache_root() -> Path:
+    configured = os.environ.get('HF_DATASETS_CACHE')
+    if configured:
+        return Path(configured).expanduser()
+    return HUB_ROOT.parent / 'datasets'
 
-    cpu_training.py calls load_dataset on the hub id. HF_HUB_OFFLINE
-    keeps that read on the snapshot just published. HF_DATASETS_OFFLINE
-    stays unset here so the arrow cache can be built from those local
-    files; the run step turns it on afterwards.
-    """
-    saved = os.environ.get('HF_HUB_OFFLINE')
-    os.environ['HF_HUB_OFFLINE'] = '1'
+
+def publish_arrow_tree(built: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    commit_marker = built / 'dataset_info.json'
+    for item in sorted(built.iterdir()):
+        if item.is_file() and item != commit_marker:
+            os.replace(item, dest / item.name)
+    if commit_marker.is_file():
+        os.replace(commit_marker, dest / commit_marker.name)
+
+
+def dataset_cache_subdir(repo_id: str) -> tuple[str, str, str]:
+    if '/' in repo_id:
+        namespace, raw_name = repo_id.split('/', 1)
+        snake_name = camelcase_to_snakecase(raw_name)
+        return raw_name, snake_name, f'{namespace}___{snake_name}'
+    snake_name = camelcase_to_snakecase(repo_id)
+    return repo_id, snake_name, snake_name
+
+
+def valid_dataset_infos(path: Path) -> bool:
     try:
-        dataset = load_dataset(asset.hf_id, split='train')
-    finally:
-        if saved is None:
-            os.environ.pop('HF_HUB_OFFLINE', None)
-        else:
-            os.environ['HF_HUB_OFFLINE'] = saved
-    if len(dataset) == 0:
-        raise RuntimeError(f'{asset.hf_id}: dataset resolved empty')
-    print(f'[dataset] {asset.hf_id} rows={len(dataset)}', flush=True)
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            return False
+        for info in payload.values():
+            if not isinstance(info, dict):
+                return False
+            DatasetInfo.from_dict(info)
+    except (
+        OSError,
+        UnicodeDecodeError,
+        TypeError,
+        ValueError,
+        KeyError,
+        AttributeError,
+    ):
+        return False
+    return True
+
+
+def stage_dataset_snapshot(snap: Path, link: Path) -> None:
+    link.mkdir()
+    for entry in snap.iterdir():
+        if entry.name == 'dataset_infos.json' and not valid_dataset_infos(entry):
+            continue
+        (link / entry.name).symlink_to(entry)
+
+
+def materialize_dataset_arrow(asset: Asset, snap: Path) -> Path:
+    raw_name, snake_name, cache_subdir = dataset_cache_subdir(asset.hf_id)
+    cache_root = datasets_cache_root()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+            dir=cache_root, prefix='.guard-arrow-') as stage_dir:
+        stage = Path(stage_dir)
+        link = stage / raw_name
+        stage_dataset_snapshot(snap, link)
+        tmp_cache = stage / 'cache'
+        builder = load_dataset_builder(str(link), cache_dir=str(tmp_cache))
+        builder.download_and_prepare()
+        built = Path(builder.cache_dir)
+        rel = built.relative_to(tmp_cache / snake_name)
+        dest = cache_root / cache_subdir / rel
+        publish_arrow_tree(built, dest)
+    return dest
+
+
+def offline_dataset_rows(repo_id: str, split: str) -> int | None:
+    env = dict(os.environ, HF_HUB_OFFLINE='1', HF_DATASETS_OFFLINE='1')
+    proc = subprocess.run(
+        [sys.executable, __file__, '--check-offline-dataset', repo_id, split],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        rows = int(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        return None
+    return rows if rows > 0 else None
+
+
+def verify_dataset(asset: Asset, snap: Path) -> None:
+    rows = offline_dataset_rows(asset.hf_id, 'train')
+    if rows is None:
+        with download_lock(asset):
+            rows = offline_dataset_rows(asset.hf_id, 'train')
+            if rows is None:
+                arrow_dir = materialize_dataset_arrow(asset, snap)
+                print(
+                    f'[arrow] {asset.hf_id} -> {arrow_dir}',
+                    flush=True,
+                )
+                rows = offline_dataset_rows(asset.hf_id, 'train')
+    if not rows:
+        raise RuntimeError(f'{asset.hf_id}: offline dataset cache unavailable')
+    print(f'[dataset] {asset.hf_id} rows={rows}', flush=True)
 
 
 def heartbeat(lock: Path, stop: threading.Event) -> None:
@@ -378,7 +480,7 @@ def resolve(name: str) -> Path:
     else:
         print(f'[cache] {asset.hf_id} -> {snap}', flush=True)
     if asset.repo_type == 'dataset':
-        verify_dataset(asset)
+        verify_dataset(asset, snap)
     return snap
 
 
@@ -396,6 +498,12 @@ def sweep_staging() -> None:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[0] == '--check-offline-dataset':
+        dataset = load_dataset(argv[1], split=argv[2])
+        if len(dataset) == 0:
+            return 1
+        print(len(dataset))
+        return 0
     unknown = [name for name in argv if name not in ASSETS]
     if not argv or unknown:
         print(
